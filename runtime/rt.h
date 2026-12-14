@@ -181,7 +181,7 @@ struct KThread {
   u64 cpu_ns0;
   int is_main;
   void* jmpbuf;
-  plat_jmpbuf jb; int jb_set; int state_new;   /* savestate restore lands here (thread_body's setjmp); state_new: recreated by a restore, start at resume */
+  plat_jmpbuf jb; int jb_set; int state_new; int state_parked_dbg;   /* savestate restore lands here (thread_body's setjmp); state_new: recreated by a restore, start at resume */
   u64 sleep_lr, sleep_n, sleep_x[31];   /* for threads.txt: catches SleepThread polling loops */
   struct { u32 imm, res, n, h0; u64 lr, a[4]; } svc_hist[24]; u32 svc_hist_n;   /* threads.txt: this thread's last SVCs */
   void* host;                  /* host thread handle: the stall dump samples where it runs */

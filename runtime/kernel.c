@@ -125,6 +125,8 @@ KThread* kthread_create(u64 entry, u64 arg, u64 stack_top, int prio, int core){
 void swr_fpcr_apply(CPU* c);
 
 static void thread_body(void* p);
+static void wl_del(KThread* t);
+static int wl_has(KThread* t);
 /* ============================================================ savestate parking
    a guest thread parks at its next SVC (entry: pc stepped back to the SVC itself so resuming re-runs it;
    exit, for threads woken from a wait: pc already past it). threads blocked in kernel waits keep a stable
@@ -138,8 +140,10 @@ static void state_park_thread(KThread* t, CPU* c, int at_entry){
   state_init();
   pm_lock(&g_state_m);
   if(at_entry) c->pc-=4;
+  t->state_parked_dbg=1;
   g_parked++; pc_broadcast(&g_state_cv);
   while(g_state_req==1 || g_state_req==2) pc_wait(&g_state_cv,&g_state_m,-1);
+  t->state_parked_dbg=0;
   g_parked--;
   int go= g_state_req==3;
   pm_unlock(&g_state_m);
@@ -147,8 +151,11 @@ static void state_park_thread(KThread* t, CPU* c, int at_entry){
   if(at_entry) c->pc+=4;
 }
 static void state_wake_all(void){
+  /* only threads in a plain sleep_nl wait (wait_kind 0; the restore path clears wait_kind first, see
+     kernel_state_restore_threads). waking a mutex/condvar/address waiter from here would return it from its
+     wait with its entry still on the wait list, and its next wait would link itself into a cycle */
   pm_lock(&g_klock);
-  for(int i=0;i<g_nthreads;i++){ KThread* t=g_threads[i]; if(t && t->state==1){ t->woken=1; t->wait_result=0; pc_signal(&t->cv); } }
+  for(int i=0;i<g_nthreads;i++){ KThread* t=g_threads[i]; if(t && t->state==1 && t->wait_kind==0){ t->woken=1; t->wait_result=0; pc_signal(&t->cv); } }
   pm_unlock(&g_klock); }
 int kernel_state_park_all(int timeout_ms){
   state_init();
@@ -164,8 +171,11 @@ int kernel_state_park_all(int timeout_ms){
       for(int i=0;i<g_nthreads;i++){ KThread* t=g_threads[i]; if(t && t->state==1 && t->wait_kind!=0) blocked++; }
       pm_unlock(&g_klock);
       if(g_parked+blocked>=want){ g_state_want=want; pm_unlock(&g_state_m); return 0; }
-      if(plat_ns()>=end){ g_state_req=0; pc_broadcast(&g_state_cv); pm_unlock(&g_state_m);
-        WARN("savestate: a guest thread did not reach an SVC in %d ms (still running something long?), state not taken\n",timeout_ms); return -1; }
+      if(plat_ns()>=end){ int pk=g_parked; g_state_req=0; pc_broadcast(&g_state_cv); pm_unlock(&g_state_m);
+        WARN("savestate: a guest thread did not reach an SVC in %d ms (parked %d of %d, still running something long?), state not taken\n",timeout_ms,pk,want);
+        { KThread* list[256]; int nn=kernel_state_collect(list,256);
+          for(int i=0;i<nn;i++){ KThread* t=list[i]; if(!t->state_parked_dbg) WARN("savestate:   thread %llu state=%d wait_kind=%d pc=%llx woken=%d\n",(unsigned long long)t->id,t->state,t->wait_kind,(unsigned long long)t->cpu.pc,t->woken); } }
+        return -1; }
       pc_wait(&g_state_cv,&g_state_m,20000000);
     } }
 }
@@ -209,7 +219,10 @@ void kernel_state_restore_threads(const StateThread* in, int n){
     if(!t){ t=kernel_state_create_saved(s->id,s->entry,s->arg,s->stack_top,s->prio,s->core); }
     CPU keep=t->cpu; t->cpu=s->cpu;
     t->cpu.mem=keep.mem; t->cpu.disp=keep.disp; t->cpu.code_lo=keep.code_lo; t->cpu.code_hi=keep.code_hi; t->cpu.rt=keep.rt; t->cpu.thread=t; t->cpu.depth=0;
-    t->tls=s->tls; t->entry=s->entry; t->arg=s->arg; t->stack_top=s->stack_top; t->prio=s->prio; t->core=s->core; t->ideal=s->ideal; t->affinity=s->affinity; t->state=1; t->wait_kind=0; t->woken=0; } }
+    t->tls=s->tls; t->entry=s->entry; t->arg=s->arg; t->stack_top=s->stack_top; t->prio=s->prio; t->core=s->core; t->ideal=s->ideal; t->affinity=s->affinity; t->state=1;
+    /* a thread restored out of a kernel wait re-runs that SVC from the top and re-registers itself there:
+       drop any wait-list entry it still has from before the restore */
+    pm_lock(&g_klock); if(wl_has(t)) wl_del(t); t->wait_kind=0; t->woken=0; pm_unlock(&g_klock); } }
 
 static void thread_body(void* p){
   KThread* t=p; kthread_set(t); CPU* c=&t->cpu;
@@ -925,7 +938,14 @@ static void swr_svc_(CPU* c, u32 imm){
     if(n->state==0) kthread_start(n); x[0]=0; return; }
   case 0x0A: svc_exit_thread(t); return;
   case 0x0B: { i64 ns=(i64)x[0]; t->sleep_lr=x[30]; t->sleep_n++; memcpy(t->sleep_x,x,sizeof t->sleep_x);
-    if(ns<=0) plat_yield(); else plat_sleep_ns(ns); return; }
+    if(ns<=0) plat_yield();
+    else { /* sleep in slices so a savestate park can stop this thread mid-sleep (some threads sleep for
+              seconds at a time and would never reach the SVC-exit park otherwise). no lock is held here,
+              so the restore longjmp out of the park is safe; the restored thread re-runs this SVC anyway */
+      u64 rem=(u64)ns;
+      while(rem){ u64 sl= rem>2000000ull? 2000000ull : rem; plat_sleep_ns((i64)sl); rem-=sl;
+        if(g_state_req==1 || g_state_req==2){ state_park_thread(t,c,0); if(g_state_req==3) break; } } }
+    return; }
   case 0x0C: { KThread* n=(KThread*)h_get_type((u32)x[1],KO_THREAD); if(!n){ x[0]=R_BADHANDLE; return; } x[0]=0; x[1]=(u32)n->prio; return; }
   case 0x0D: { KThread* n=(KThread*)h_get_type((u32)x[0],KO_THREAD); if(!n){ x[0]=R_BADHANDLE; return; } n->prio=(int)(u32)x[1]; x[0]=0; return; }
   case 0x0E: { KThread* n=(KThread*)h_get_type((u32)x[2],KO_THREAD); if(!n){ x[0]=R_BADHANDLE; return; } x[0]=0; x[1]=(u32)n->ideal; x[2]=n->affinity; return; }
