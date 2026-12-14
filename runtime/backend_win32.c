@@ -32,8 +32,17 @@ extern int g_opt_fps;
 
 static int g_ls_mode=0; static char g_ls_path[1024];
 
+static int g_arrows_stick;
+static struct { int vk, bit; } g_remap[16]; static int g_nremap;
+static int vk_by_name(const char* n);
+
 void backend_ini(const char* k, const char* v){
-  if(!strcmp(k,"fullscreen")) g_want_fs=atoi(v);
+  if(!strcmp(k,"arrows_stick")) g_arrows_stick=atoi(v);
+  else if(!strcmp(k,"keymap")){ g_nremap=0; const char* p=v;
+    while(*p && g_nremap<16){ char nm[32]; int i=0; while(*p && *p!=':' && *p!=',' && i<31) nm[i++]=*p++; nm[i]=0;
+      if(*p!=':') break; p++; int bit=atoi(p); while(*p && *p!=',') p++; if(*p==',') p++;
+      int vk=vk_by_name(nm); if(vk>=0 && bit>=0 && bit<16){ g_remap[g_nremap].vk=vk; g_remap[g_nremap].bit=bit; g_nremap++; } } }
+  else if(!strcmp(k,"fullscreen")) g_want_fs=atoi(v);
   else if(!strcmp(k,"lossless_scaling")) g_ls_mode=atoi(v);
   else if(!strcmp(k,"lossless_path")) strncpy(g_ls_path,v,1023);
   else if(!strcmp(k,"seconds")) g_seconds=atoi(v);
@@ -239,11 +248,22 @@ static void show_controls(void){
   MSG msg; while(IsWindow(h) && GetMessageA(&msg,NULL,0,0)>0){ TranslateMessage(&msg); DispatchMessageA(&msg); }
   EnableWindow(g_hwnd,TRUE); SetForegroundWindow(g_hwnd); if(fs) set_fullscreen(1); g_controls_open=0; keys_held=0; mouse_capture();
 }
+/* ini remaps like the SDL2 backend's (arrows_stick=1, keymap=LShift:9 for ReMeat) */
+static int vk_by_name(const char* n){
+  static const struct { const char* n; int vk; } t[]={
+    {"LShift",VK_LSHIFT},{"RShift",VK_RSHIFT},{"LCtrl",VK_LCONTROL},{"RCtrl",VK_RCONTROL},
+    {"LAlt",VK_LMENU},{"RAlt",VK_RMENU},{"Space",VK_SPACE},{"Return",VK_RETURN},{"Tab",VK_TAB},
+    {"CapsLock",VK_CAPITAL},{"Up",VK_UP},{"Down",VK_DOWN},{"Left",VK_LEFT},{"Right",VK_RIGHT},{NULL,0}};
+  for(int i=0;t[i].n;i++) if(!strcasecmp(n,t[i].n)) return t[i].vk;
+  return -1; }
+
 static u64 keymap(WPARAM k){
+  for(int i=0;i<g_nremap;i++) if((int)k==g_remap[i].vk) return 1ull<<g_remap[i].bit;
   switch(k){ case 'X': case VK_SPACE: return 1ull<<0; case 'Z': return 1ull<<1; case 'C': return 1ull<<2; case 'V': return 1ull<<3;
     case 'Q': return 1ull<<6; case 'E': return 1ull<<7; case '1': return 1ull<<8; case '3': return 1ull<<9;
     case VK_RETURN: return 1ull<<10; case VK_BACK: return 1ull<<11;
-    case VK_LEFT: return 1ull<<12; case VK_UP: return 1ull<<13; case VK_RIGHT: return 1ull<<14; case VK_DOWN: return 1ull<<15;
+    case VK_LEFT: return (1ull<<12)|(g_arrows_stick? 1ull<<40 : 0); case VK_UP: return (1ull<<13)|(g_arrows_stick? 1ull<<41 : 0);
+    case VK_RIGHT: return (1ull<<14)|(g_arrows_stick? 1ull<<42 : 0); case VK_DOWN: return (1ull<<15)|(g_arrows_stick? 1ull<<43 : 0);
     /* stick keys, turned into axes later */
     case 'A': return 1ull<<40; case 'W': return 1ull<<41; case 'D': return 1ull<<42; case 'S': return 1ull<<43;
     case 'J': return 1ull<<44; case 'I': return 1ull<<45; case 'L': return 1ull<<46; case 'K': return 1ull<<47; }
@@ -266,6 +286,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l){
     if(w==VK_ESCAPE){ g_quit=1; return 0; }
     if(w==VK_F11){ set_fullscreen(!g_fullscreen); return 0; }
     if(w==VK_F1){ show_controls(); return 0; }
+    if(w==VK_F9){ extern void state_trigger(int); state_trigger(0); return 0; }
+    if(w==VK_F10){ extern void state_trigger(int); state_trigger((GetAsyncKeyState(VK_SHIFT)&0x8000)? 2 : 1); return 0; }
     if(w==VK_F3){ g_shot_req=1; return 0; }
     if(w==VK_F7){ g_rec_toggle=1; return 0; }
     if(w==VK_F8){ extern volatile int g_shot8_req; g_shot8_req=1; return 0; }

@@ -60,6 +60,48 @@ static void scan(const char* host, int di){
   for(int i=0;i<n;i++) free(names[i]); free(names); free(isdir); free(sizes);
 }
 
+/* ============================================================ mods
+   loose RomFS overlays: mods=1 (default) applies, in this order, every immediate subfolder of
+   <game>_data/mods/ and of <exe dir>/mods/ (each subfolder is one mod pack mirroring the romfs root,
+   files dropped directly in a mods/ folder count as one pack), later packs win. a file at the same
+   romfs path replaces the base file (host path and size), new paths are added. folder romfses only. */
+int g_opt_mods=1;
+static int mod_find_dir(int parent, const char* name){ for(int d=dn[parent].first_child; d>=0; d=dn[d].next_sib) if(!strcmp(dn[d].name,name)) return d; return -1; }
+static int mod_find_file(int parent, const char* name){ for(int f=dn[parent].first_file; f>=0; f=fn[f].next_sib) if(!strcmp(fn[f].name,name)) return f; return -1; }
+static int mod_dir_new(int parent, const char* name){ int d=add_dir(name,parent);
+  if(dn[parent].first_child<0) dn[parent].first_child=d;
+  else { int t=dn[parent].first_child; while(dn[t].next_sib>=0) t=dn[t].next_sib; dn[t].next_sib=d; }
+  return d; }
+static void mod_walk(const char* host, int di){
+  PDir d; if(plat_dir_open(&d,host)) return;
+  while(plat_dir_next(&d)){
+    char p[2048]; snprintf(p,sizeof p,"%s/%s",host,d.name);
+    if(d.is_dir){ int c=mod_find_dir(di,d.name); if(c<0) c=mod_dir_new(di,d.name); mod_walk(p,c); }
+    else { int f=mod_find_file(di,d.name);
+      if(f>=0){ free(fn[f].host); fn[f].host=strdup(p); fn[f].size=d.size; }
+      else { int nf=add_file(d.name,di,d.size,p);
+        if(dn[di].first_file<0) dn[di].first_file=nf;
+        else { int t=dn[di].first_file; while(fn[t].next_sib>=0) t=fn[t].next_sib; fn[t].next_sib=nf; } }
+      LOG("mod: %s\n",p); } }
+  plat_dir_close(&d); }
+static void mods_apply_root(const char* root){
+  PDir d; if(plat_dir_open(&d,root)) return;
+  /* loose files directly in the root first (lowest priority), then each subfolder as a pack */
+  char** packs=NULL; int np=0, capp=0;
+  while(plat_dir_next(&d)){
+    char p[2048]; snprintf(p,sizeof p,"%s/%s",root,d.name);
+    if(d.is_dir){ if(np==capp){ capp=capp?capp*2:16; packs=realloc(packs,sizeof(char*)*capp); } packs[np++]=strdup(p); }
+    else { int f=mod_find_file(0,d.name);
+      if(f>=0){ free(fn[f].host); fn[f].host=strdup(p); fn[f].size=d.size; LOG("mod: %s\n",p); }
+      else { int nf=add_file(d.name,0,d.size,p);
+        if(dn[0].first_file<0) dn[0].first_file=nf;
+        else { int t=dn[0].first_file; while(fn[t].next_sib>=0) t=fn[t].next_sib; fn[t].next_sib=nf; }
+        LOG("mod: %s\n",p); } } }
+  plat_dir_close(&d);
+  qsort(packs,np,sizeof(char*),cmpname);
+  for(int i=0;i<np;i++){ mod_walk(packs[i],0); free(packs[i]); }
+  free(packs); }
+
 static u32 rhash(u32 parent, const char* s){ u32 h=parent^123456789u; for(;*s;s++){ h=(h>>5)|(h<<27); h^=(u8)*s; } return h; }
 
 static u32 hcount(u32 n){ if(n<3) return 3; if(n<19) return n|1; u32 c=n; while(!(c%2)||!(c%3)||!(c%5)||!(c%7)||!(c%11)||!(c%13)||!(c%17)) c++; return c; }
@@ -69,6 +111,9 @@ static int rf_cmp(const void* a, const void* b){ const RFile* x=a,*y=b; return x
 static void romfs_build(const char* dir){
   add_dir("",0); dn[0].parent=0; g_romdir_len=strlen(dir);
   scan(dir,0);
+  if(g_opt_mods){ char p[1200];
+    snprintf(p,sizeof p,"%smods",g_datadir); if(plat_is_dir(p)){ LOG("mods: applying packs from %s\n",p); mods_apply_root(p); }
+    snprintf(p,sizeof p,"%smods",g_exedir); if(plat_is_dir(p)){ LOG("mods: applying packs from %s\n",p); mods_apply_root(p); } }
   /* table offsets */
   u32 doff=0; for(int i=0;i<ndn;i++){ dn[i].off=doff; doff+=0x18+((strlen(dn[i].name)+3)&~3u); }
   u32 foff=0; for(int i=0;i<nfn;i++){ fn[i].off=foff; foff+=0x20+((strlen(fn[i].name)+3)&~3u); }
@@ -402,8 +447,13 @@ static int fsp_disp(SvcObj* o, IpcCtx* c){
     case 1005: out32(c,0); return 0;
     case 1009: out_obj(c,svc_generic("IFileSystemProxyAccessLog")); return 0;
     case 620: case 630: case 631: case 632: case 800: return 0;
-    case 8: case 11: case 17: case 19: case 31: return RC(2,1001);
-    case 2: case 7: return RC(2,1001);
+    case 7: case 8: case 10: case 2: { /* OpenFileSystemWithPatch / OpenFileSystemWithId (legacy cmd 8, 16.0+ cmd 10) / OpenDataFileSystemByCurrentProcess:
+       the romfs mount, as an IFileSystem over the romfs folder. nn::fs::QueryMountRomCacheSize goes through
+       here, and games that fail it skip their read-cache allocation and crash on the stale buffer behind it */
+      char rp[1200]; snprintf(rp,sizeof rp,"%sromfs",g_datadir);
+      if(plat_is_dir(rp)){ out_obj(c,hostfs_new(rp)); return 0; }
+      return RC(2,1001); }
+    case 11: case 17: case 19: case 31: return RC(2,1001);
   }
   return stub_ok(o,c); }
 

@@ -1530,7 +1530,7 @@ char* shader_to_glsl(const u8* code, u32 max_bytes, int stage, ShaderInfo* si){
        another layer get pushed off screen */
     else sb_put(D,"bool swr_lk=false;\n#define SWR_SET_LAYER(v) swr_lk=(int(v)!=int(swr_vp.z))\n"); }
   if(stage==ST_FS && (si->sph[0]>>15&1)) {}
-  if(stage==ST_FS && si->uses_position_in) sb_f(D,"layout(std140, binding=%d) uniform SWR_RS { vec4 swr_rs; };\n",g_rs_binding);   /* 1/res scale */
+  if(stage==ST_FS && si->uses_position_in) sb_f(D, g_glsl_version>=420? "layout(std140, binding=%d) uniform SWR_RS { vec4 swr_rs; };\n" : "layout(std140) uniform SWR_RS { vec4 swr_rs; };\n",g_rs_binding);   /* 1/res scale (no binding= below GLSL 4.20: gpu_gl binds by name at link) */
   /* packed binding numbers, intel's windows driver has very few: VS 0.., FS 1.., the rest 2.. */
   int slot= (g_sh_mesh==1 || (g_sh_mesh && g_sh_mesh_vslot))? 0 : stage==ST_VS? 0 : stage==ST_FS? 1 : 2;   /* a program in the vertex slot reads that stage's bindings */
   int base_bind=slot*18;
@@ -1569,9 +1569,13 @@ char* shader_to_glsl(const u8* code, u32 max_bytes, int stage, ShaderInfo* si){
   for(int i=0;i<18;i++) if(si->cbuf_mask&(1u<<i)){
     if(si->cbuf_ssbo_mask&(1u<<i))
       sb_f(D,"layout(std430, binding=%d) readonly buffer S%d_CB%d { vec4 d[4096]; } cb%d;\n",24+slot*4+cb_ssbo_rank++,stage,i,i);
-    else sb_f(D,"layout(std140, binding=%d) uniform S%d_CB%d { vec4 d[4096]; } cb%d;\n",base_bind+i,stage,i,i);
+    else if(g_glsl_version>=420) sb_f(D,"layout(std140, binding=%d) uniform S%d_CB%d { vec4 d[4096]; } cb%d;\n",base_bind+i,stage,i,i);
+    else sb_f(D,"layout(std140) uniform S%d_CB%d { vec4 d[4096]; } cb%d;\n",stage,i,i);
   }
-  for(int i=0;i<si->ntex;i++){ ShTex* t=&si->tex[i]; if(t->lod_query) sb_f(D,"layout(location=%d) uniform vec4 S%d_lod%d;\n#define swr_lod%d S%d_lod%d\n",256+slot*32+i,stage,i,i,stage,i); sb_f(D,"layout(binding=%d) uniform %s S%d_tex%d;\n#define tex%d S%d_tex%d\n",slot*32+i,T("%s%s",(!t->shadow && ((si->tex_int_mask>>i)&1))? (((si->tex_sint_mask>>i)&1)? "i" : "u") : "",samp_type(t->type,t->array,t->shadow)),stage,i,i,stage,i); }   /* stage-unique name */
+  for(int i=0;i<si->ntex;i++){ ShTex* t=&si->tex[i];
+    if(t->lod_query){ if(g_glsl_version>=420) sb_f(D,"layout(location=%d) uniform vec4 S%d_lod%d;\n#define swr_lod%d S%d_lod%d\n",256+slot*32+i,stage,i,i,stage,i); else sb_f(D,"uniform vec4 S%d_lod%d;\n#define swr_lod%d S%d_lod%d\n",stage,i,i,stage,i); }
+    if(g_glsl_version>=420) sb_f(D,"layout(binding=%d) uniform %s S%d_tex%d;\n#define tex%d S%d_tex%d\n",slot*32+i,T("%s%s",(!t->shadow && ((si->tex_int_mask>>i)&1))? (((si->tex_sint_mask>>i)&1)? "i" : "u") : "",samp_type(t->type,t->array,t->shadow)),stage,i,i,stage,i);   /* stage-unique name */
+    else sb_f(D,"uniform %s S%d_tex%d;\n#define tex%d S%d_tex%d\n",T("%s%s",(!t->shadow && ((si->tex_int_mask>>i)&1))? (((si->tex_sint_mask>>i)&1)? "i" : "u") : "",samp_type(t->type,t->array,t->shadow)),stage,i,i,stage,i); }
   if(stage==ST_VS){
     for(int i=0;i<32;i++) if(c->in_used[i]){ si->in_mask|=1u<<i; int isint=(attr_int>>i)&1; sb_f(D,"layout(location=%d) in %s in_attr%d;\n",i,isint? ((si->attr_sint_mask>>i)&1? "ivec4":"uvec4") : "vec4",i); }
     for(int i=0;i<32;i++) if(c->out_used[i]){ si->out_mask|=1u<<i; sb_f(D,"layout(location=%d) out vec4 out_attr%d;\n",i,i); }
@@ -1632,7 +1636,7 @@ char* shader_to_glsl(const u8* code, u32 max_bytes, int stage, ShaderInfo* si){
     for(int i=0;i<32;i++) if(c->out_used[i]) sb_f(D,"  out_attr%d = vec4(0.0,0.0,0.0,1.0);\n",i); }
   /* VS regs are precise. the depth prepass and the color pass use different shaders with the same position math,
      if the driver fuses an fma in only one of them the depths differ by an ulp and the EQUAL test fails */
-  { static int nop=-1; if(nop<0) nop=getenv("SWR_NO_PRECISE_VS")!=NULL;
+  { static int nop=-1; if(nop<0) nop=getenv("SWR_NO_PRECISE_VS")!=NULL || g_glsl_version<420;   /* precise is 4.20: macOS GL 4.1 has no such keyword, depth prepass ulp differences are the price there */
     const char* rq= (c->stage==ST_VS && !nop)? "precise uint" : "uint";
     for(int i=0;i<255;i++) if(c->used_reg[i]) sb_f(D,"  %s r%d = 0u;\n",rq,i); }
   for(int i=0;i<7;i++) if(c->used_pred[i]) sb_f(D,"  bool p%d = false;\n",i);

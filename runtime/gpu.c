@@ -17,26 +17,27 @@ static PMutex g_gpulock;
 extern volatile int g_cs_any; void cs_mem_need(u64 a, u64 n);
 
 int gmem_read(u64 gva, void* dst, u64 size){
-  u8* d=dst; if(size && !guest_span_readable(gva,size,1)) return -1; if(g_cs_any) cs_mem_need(gva,size);
+  /* the readable check runs on the translated guest address: GPU As vas (0x500030000 and friends on NVN games like
+     super meat boy) are not guest vas, so checking the span at the GPU va rejected every pushbuffer they sent */
+  u8* d=dst; if(g_cs_any) cs_mem_need(gva,size);
   while(size){ u64 cpu=gmmu_translate(gva); u64 n=0x1000-(gva&0xFFF); if(n>size) n=size;
-    if(!cpu){ memset(d,0,n); } else memcpy(d,GP(cpu),n);
+    if(!cpu){ memset(d,0,n); } else if(!guest_span_readable(cpu,n,1)){ return -1; } else memcpy(d,GP(cpu),n);
     d+=n; gva+=n; size-=n; }
   return 0; }
 
 void (*g_ww_touch)(u64 cpu);   /* GPU wrote guest memory, record it for write tracking */
 int gmem_write(u64 gva, const void* src, u64 size){
   const u8* s=src; u64 g0=gva, s0=size;
-  if(size && !guest_span_writable(gva,size,1)) return -1;
   while(size){ u64 cpu=gmmu_translate(gva); u64 n=0x1000-(gva&0xFFF); if(n>size) n=size;
-    if(cpu){ memcpy(GP(cpu),s,n); if(g_ww_touch) g_ww_touch(cpu); } s+=n; gva+=n; size-=n; }
+    if(cpu && guest_span_writable(cpu,n,1)){ memcpy(GP(cpu),s,n); if(g_ww_touch) g_ww_touch(cpu); } s+=n; gva+=n; size-=n; }
   gpu_mem_written(g0,s0);
   return 0; }
 
 u8* gmem_ptr(u64 gva, u64 size){
-  /* host pointer, only if the whole range is contiguous */
-  if(size && !guest_span_readable(gva,size,1)) return NULL;
+  /* host pointer, only if the whole range is contiguous (readable checked on the translated guest range) */
   if(g_cs_any) cs_mem_need(gva,size);
   u64 c0=gmmu_translate(gva); if(!c0) return NULL;
+  if(size && !guest_span_readable(c0,size,1)) return NULL;
   for(u64 o=(0x1000-(gva&0xFFF));o<size;o+=0x1000){ if(gmmu_translate(gva+o)!=c0+o) return NULL; }
   return GP(c0); }
 

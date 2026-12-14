@@ -1,0 +1,250 @@
+/* SwitchRecomp - Copyright 2026 MZ Labs
+   Licensed under the GNU Affero General Public License v3.0, see LICENSE.txt and NOTICE.txt.
+   Forks and derived works have to keep the credit to SwitchRecomp by MZ Labs and the startup screen. */
+/* savestates and rewind: park every guest thread at an SVC boundary (kernel.c), quiesce the GPU thread,
+   then copy guest memory (sparse: only nonzero pages) and every thread's CPU state. restoring writes the
+   memory back, puts the CPUs back and longjmps the threads into thread_body with those registers, so they
+   re-run the SVC they parked at (or continue after it, for the ones woken out of a wait). the GPU's own
+   textures are dropped and rebuilt from the restored memory.
+   limits of v1, on purpose: kernel handles and sessions are the runtime's, not the snapshot's (a handle a
+   thread opened after the state was taken may not mean the same thing after a load), audio queues keep
+   playing what was queued, and a thread that does not reach an SVC or a kernel wait within the park
+   timeout aborts the capture instead of being half-saved */
+#include "rt.h"
+#include <setjmp.h>
+
+extern void gpu_gl_state_quiesce(void);
+extern void gpu_gl_state_reset(void);
+extern u64 guest_ns(void);
+extern void swr_time_rebase(u64 guest_ns_now);
+extern char g_exedir[1024];
+
+int g_state_slot;
+int g_opt_rewind=1;
+static int g_rewind_interval=5, g_rewind_max_mb=512;
+static char g_load_state[1024];
+static int g_state_busy;
+
+#define ST_MAGIC 0x31534D53u   /* SMS1 */
+#define ST_VERSION 1
+
+typedef struct { u8* p; size_t n, cap; } Vec;
+static void vec_put(Vec* v, const void* d, size_t n){
+  if(v->n+n>v->cap){ size_t nc=(v->n+n)*2+65536; v->p=realloc(v->p,nc); v->cap=nc; }
+  memcpy(v->p+v->n,d,n); v->n+=n; }
+static void vec_u32(Vec* v, u32 x){ vec_put(v,&x,4); }
+static void vec_u64(Vec* v, u64 x){ vec_put(v,&x,8); }
+static void vec_i32(Vec* v, i32 x){ vec_put(v,&x,4); }
+
+typedef struct { Vec* v; u32 nblocks; } CapCtx;
+static int page_nonzero(const u8* p){ static const u8 zero[4096]; return memcmp(p,zero,4096)!=0; }
+static void cap_block(u64 addr, u64 size, u32 state, u32 perm, void* arg){
+  CapCtx* c=arg; Vec* v=c->v; c->nblocks++;
+  vec_u64(v,addr); vec_u64(v,size); vec_u32(v,state); vec_u32(v,perm);
+  u32 npages=(u32)(size>>12);
+  u32* idx=NULL; int nidx=0, capidx=0;
+  for(u32 i=0;i<npages;i++) if(page_nonzero(GP(addr+(u64)i*4096))){
+    if(nidx>=capidx){ capidx=capidx?capidx*2:1024; idx=realloc(idx,sizeof(u32)*capidx); } idx[nidx++]=i; }
+  vec_u32(v,(u32)nidx);
+  for(int i=0;i<nidx;i++) vec_u32(v,idx[i]);
+  for(int i=0;i<nidx;i++) vec_put(v,GP(addr+(u64)idx[i]*4096),4096);
+  free(idx);
+}
+
+static int state_capture_mem(void** out, size_t* outlen){
+  if(kernel_state_park_all(3000)) return -1;
+  gpu_gl_state_quiesce();
+  Vec v={0};
+  StateThread ths[256]; int nt=kernel_state_snapshot_threads(ths,256);
+  vec_u32(&v,ST_MAGIC); vec_u32(&v,ST_VERSION); vec_u64(&v,g_title_id); vec_u64(&v,guest_ns());
+  vec_u32(&v,(u32)nt);
+  size_t nblk_at=v.n; vec_u32(&v,0);
+  for(int i=0;i<nt;i++){ StateThread* t=&ths[i];
+    /* a thread blocked in a kernel wait parked inside its SVC handler: its pc already points past the SVC,
+       step it back so the restore re-runs the wait and re-registers instead of continuing with a fake result */
+    if(t->cpu.thread){ KThread* kt=(KThread*)t->cpu.thread; if(kt->wait_kind!=0 && t->cpu.pc>=4) t->cpu.pc-=4; }
+    vec_u64(&v,t->id); vec_u64(&v,t->entry); vec_u64(&v,t->arg); vec_u64(&v,t->stack_top); vec_u64(&v,t->tls);
+    vec_i32(&v,t->prio); vec_i32(&v,t->core); vec_i32(&v,t->ideal); vec_u64(&v,t->affinity);
+    vec_put(&v,t->cpu.x,sizeof t->cpu.x); vec_u64(&v,t->cpu.pc);
+    vec_u32(&v,(t->cpu.n<<3)|(t->cpu.z<<2)|(t->cpu.cf<<1)|t->cpu.vf);
+    vec_put(&v,t->cpu.v,sizeof t->cpu.v);
+    vec_u32(&v,t->cpu.fpcr); vec_u32(&v,t->cpu.fpsr);
+    vec_u64(&v,t->cpu.tpidr); vec_u64(&v,t->cpu.tpidrro);
+    vec_u64(&v,t->cpu.excl_addr); vec_u64(&v,t->cpu.excl_val); vec_u64(&v,t->cpu.excl_val2);
+    vec_u32(&v,t->cpu.excl_size); vec_u32(&v,t->cpu.excl_on); }
+  { CapCtx cc={&v,0}; mem_blocks_each(cap_block,&cc); memcpy(v.p+nblk_at,&cc.nblocks,4); }
+  *out=v.p; *outlen=v.n;
+  kernel_state_resume_all();
+  return 0;
+}
+
+/* ---- restore ---- */
+typedef struct { const u8* p; size_t n, o; int err; } Rd;
+static u32 rd_u32(Rd* r){ u32 x=0; if(r->o+4<=r->n){ memcpy(&x,r->p+r->o,4); r->o+=4; } else r->err=1; return x; }
+static u64 rd_u64(Rd* r){ u64 x=0; if(r->o+8<=r->n){ memcpy(&x,r->p+r->o,8); r->o+=8; } else r->err=1; return x; }
+static void rd_bytes(Rd* r, void* d, size_t n){ if(r->o+n<=r->n){ memcpy(d,r->p+r->o,n); r->o+=n; } else r->err=1; }
+
+typedef struct { u64 addr, size; } BlkEnt;
+typedef struct { BlkEnt* out; int n, cap; } CollectCtx;
+static void collect_cb(u64 addr, u64 size, u32 state, u32 perm, void* arg){
+  (void)state; (void)perm;
+  CollectCtx* c=arg;
+  if(c->n>=c->cap){ c->cap=c->cap?c->cap*2:128; c->out=realloc(c->out,sizeof(BlkEnt)*c->cap); }
+  c->out[c->n].addr=addr; c->out[c->n].size=size; c->n++;
+}
+
+static int state_restore_mem(const void* buf, size_t len){
+  Rd r={buf,len,0,0};
+  u32 magic=rd_u32(&r), ver=rd_u32(&r);
+  if(r.err || magic!=ST_MAGIC || ver!=ST_VERSION){ WARN("savestate: not a state file (magic/ver mismatch)\n"); return -1; }
+  u64 tid=rd_u64(&r), gns=rd_u64(&r);
+  if(tid && tid!=g_title_id) WARN("savestate: state is for title %llx, this game is %llx (restoring anyway)\n",(unsigned long long)tid,(unsigned long long)g_title_id);
+  u32 nt=rd_u32(&r), nb=rd_u32(&r);
+  if(r.err || nt>256 || nb>65536){ WARN("savestate: corrupt header\n"); return -1; }
+  StateThread* ths=calloc(nt?nt:1,sizeof(StateThread));
+  for(u32 i=0;i<nt && !r.err;i++){ StateThread* t=&ths[i];
+    t->id=rd_u64(&r); t->entry=rd_u64(&r); t->arg=rd_u64(&r); t->stack_top=rd_u64(&r); t->tls=rd_u64(&r);
+    t->prio=(i32)rd_u32(&r); t->core=(i32)rd_u32(&r); t->ideal=(i32)rd_u32(&r); t->affinity=rd_u64(&r);
+    rd_bytes(&r,t->cpu.x,sizeof t->cpu.x); t->cpu.pc=rd_u64(&r);
+    u32 fl=rd_u32(&r); t->cpu.n=(fl>>3)&1; t->cpu.z=(fl>>2)&1; t->cpu.cf=(fl>>1)&1; t->cpu.vf=fl&1;
+    rd_bytes(&r,t->cpu.v,sizeof t->cpu.v);
+    t->cpu.fpcr=rd_u32(&r); t->cpu.fpsr=rd_u32(&r);
+    t->cpu.tpidr=rd_u64(&r); t->cpu.tpidrro=rd_u64(&r);
+    t->cpu.excl_addr=rd_u64(&r); t->cpu.excl_val=rd_u64(&r); t->cpu.excl_val2=rd_u64(&r);
+    t->cpu.excl_size=rd_u32(&r); t->cpu.excl_on=rd_u32(&r); }
+  if(r.err){ free(ths); WARN("savestate: truncated thread section\n"); return -1; }
+  /* remember where the blocks start; applying them needs the file parsed twice (unmap extras first) */
+  size_t blocks_at=r.o;
+  if(kernel_state_park_all(3000)){ free(ths); return -1; }
+  gpu_gl_state_quiesce();
+  /* unmap current blocks the snapshot does not have (their pages come back zeroed when remapped later) */
+  { Rd r2={buf,len,blocks_at,0};
+    /* first pass: collect snapshot block list */
+    BlkEnt* want=NULL; int nwant=0, capwant=0;
+    for(u32 i=0;i<nb && !r2.err;i++){ u64 a=rd_u64(&r2), s=rd_u64(&r2); rd_u32(&r2); rd_u32(&r2);
+      u32 np=rd_u32(&r2); r2.o+= (size_t)np*4; r2.o+= (size_t)np*4096;
+      if(r2.o>r2.n){ r2.err=1; break; }
+      if(nwant>=capwant){ capwant=capwant?capwant*2:64; want=realloc(want,sizeof(BlkEnt)*capwant); }
+      want[nwant].addr=a; want[nwant].size=s; nwant++; }
+    if(r2.err){ free(want); free(ths); kernel_state_resume_all(); WARN("savestate: truncated block section\n"); return -1; }
+    /* current blocks */
+    { CollectCtx cc={0}; mem_blocks_each(collect_cb,&cc);
+      for(int i=0;i<cc.n;i++){ int keep=0; for(int k=0;k<nwant;k++) if(want[k].addr==cc.out[i].addr && want[k].size==cc.out[i].size){ keep=1; break; }
+        if(!keep) mem_unmap(cc.out[i].addr,cc.out[i].size); }
+      free(cc.out); }
+    free(want);
+    /* second pass: map + zero + write present pages */
+    r.o=blocks_at;
+    for(u32 i=0;i<nb && !r.err;i++){ u64 a=rd_u64(&r), s=rd_u64(&r); u32 st=rd_u32(&r), pm=rd_u32(&r);
+      u32 np=rd_u32(&r);
+      MemBlock mb; mem_query(a,&mb);
+      if(mb.state==MS_FREE || mb.addr!=a){ if(mem_map(a,s,st,pm)) { r.err=1; break; } }
+      else if(mb.size!=s){ mem_unmap(mb.addr,mb.size); if(mem_map(a,s,st,pm)){ r.err=1; break; } }
+      memset(GP(a),0,(size_t)s);
+      u32* idx=malloc(sizeof(u32)*(np?np:1));
+      for(u32 k=0;k<np;k++) idx[k]=rd_u32(&r);
+      for(u32 k=0;k<np;k++){ if(r.o+4096>r.n){ r.err=1; break; } memcpy(GP(a+(u64)idx[k]*4096),r.p+r.o,4096); r.o+=4096; }
+      free(idx); }
+  }
+  if(r.err){ free(ths); kernel_state_resume_all(); WARN("savestate: corrupt block data\n"); return -1; }
+  kernel_state_restore_threads(ths,nt);
+  free(ths);
+  swr_time_rebase(gns);
+  gpu_gl_state_reset();
+  kernel_state_restore_resume();
+  LOG("savestate: loaded\n");
+  return 0;
+}
+
+/* ---- slots, rewind ring, triggers ---- */
+static int state_write_file(const char* path, const void* buf, size_t len){
+  char tmp[1200]; snprintf(tmp,sizeof tmp,"%s.tmp",path);
+  { char d[1200]; snprintf(d,sizeof d,"%sstates",g_exedir); plat_mkdir(d); }
+  FILE* f=fopen(tmp,"wb"); if(!f) return -1;
+  int ok= fwrite(buf,1,len,f)==len; fclose(f);
+  if(!ok){ remove(tmp); return -1; }
+  remove(path); return rename(tmp,path)? -1 : 0;
+}
+static void* state_read_file(const char* path, size_t* len){
+  FILE* f=fopen(path,"rb"); if(!f) return NULL;
+  fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET);
+  if(n<=0){ fclose(f); return NULL; }
+  void* b=malloc((size_t)n); if(fread(b,1,(size_t)n,f)!=(size_t)n){ free(b); fclose(f); return NULL; }
+  fclose(f); *len=(size_t)n; return b;
+}
+static void slot_path(char* out, size_t cap, int slot){ snprintf(out,cap,"%sstates/slot%d.state",g_exedir,slot); }
+
+static int state_save_slot(int slot){
+  void* buf=NULL; size_t len=0;
+  if(state_capture_mem(&buf,&len)) { WARN("savestate: capture failed\n"); return -1; }
+  char p[1200]; slot_path(p,sizeof p,slot);
+  int rc=state_write_file(p,buf,len); free(buf);
+  if(rc) WARN("savestate: could not write %s\n",p);
+  else LOG("savestate: saved slot %d (%llu MB)\n",slot,(unsigned long long)(len>>20));
+  return rc;
+}
+static int state_load_slot(int slot){
+  char p[1200]; slot_path(p,sizeof p,slot);
+  size_t len=0; void* buf=state_read_file(p,&len);
+  if(!buf){ WARN("savestate: no state in slot %d\n",slot); return -1; }
+  int rc=state_restore_mem(buf,len); free(buf); return rc;
+}
+
+/* rewind ring: whole snapshots in memory, oldest dropped past the byte budget */
+#define RW_MAX 64
+static struct { u8* buf; size_t len; } g_rw[RW_MAX];
+static int g_rw_n; static size_t g_rw_bytes;
+static void rw_push(void* buf, size_t len){
+  if(g_rw_n>=RW_MAX){ free(g_rw[0].buf); g_rw_bytes-=g_rw[0].len; memmove(&g_rw[0],&g_rw[1],sizeof g_rw[0]*(RW_MAX-1)); g_rw_n--; }
+  while(g_rw_n && g_rw_bytes+len>(size_t)g_rewind_max_mb*1024*1024){ free(g_rw[0].buf); g_rw_bytes-=g_rw[0].len; memmove(&g_rw[0],&g_rw[1],sizeof g_rw[0]*(--g_rw_n)); }
+  if(len>(size_t)g_rewind_max_mb*1024*1024){ free(buf); return; }
+  g_rw[g_rw_n].buf=buf; g_rw[g_rw_n].len=len; g_rw_n++; g_rw_bytes+=len;
+}
+static int rw_rewind(void){
+  if(!g_rw_n){ WARN("savestate: rewind ring is empty\n"); return -1; }
+  g_rw_n--; void* buf=g_rw[g_rw_n].buf; size_t len=g_rw[g_rw_n].len; g_rw_bytes-=len;
+  int rc=state_restore_mem(buf,len); free(buf); return rc;
+}
+
+void state_trigger(int load){
+  if(g_state_busy) return;
+  g_state_busy=1;
+  if(load==2) rw_rewind();
+  else if(load) state_load_slot(g_state_slot);
+  else state_save_slot(g_state_slot);
+  g_state_busy=0;
+}
+
+static u64 g_rw_next;
+void state_tick(void){
+  if(g_state_busy) return;
+  /* SWR_STATE_TEST=1: save at 8 s, load back at 14 s, rewind-step at 20 s (smoke test for CI and debugging) */
+  { static u64 t0; static int stage;
+    if(getenv("SWR_STATE_TEST")){
+      if(!t0) t0=plat_ns();
+      u64 el=(plat_ns()-t0)/1000000ull;
+      if(stage==0 && el>8000){ stage=1; g_state_busy=1; state_save_slot(99); g_state_busy=0; }
+      else if(stage==1 && el>14000){ stage=2; g_state_busy=1; state_load_slot(99); g_state_busy=0; }
+      else if(stage==2 && el>20000){ stage=3; g_state_busy=1; rw_rewind(); g_state_busy=0; }
+    } }
+  if(g_load_state[0]){ char p[1024]; strncpy(p,g_load_state,sizeof p-1); p[sizeof p-1]=0; g_load_state[0]=0;
+    size_t len=0; void* buf=state_read_file(p,&len);
+    if(buf){ g_state_busy=1; state_restore_mem(buf,len); free(buf); g_state_busy=0; }
+    else WARN("savestate: load_state %s not found\n",p); }
+  if(g_opt_rewind){
+    u64 now=plat_ns();
+    if(!g_rw_next) g_rw_next=now+(u64)g_rewind_interval*1000000000ull;
+    else if(now>=g_rw_next && !g_state_busy){
+      void* buf=NULL; size_t len=0;
+      if(!state_capture_mem(&buf,&len)) rw_push(buf,len);
+      g_rw_next=now+(u64)g_rewind_interval*1000000000ull; }
+  }
+}
+
+void state_ini(const char* k, const char* v){
+  if(!strcmp(k,"state_slot")) g_state_slot=atoi(v);
+  else if(!strcmp(k,"rewind")) g_opt_rewind=atoi(v);
+  else if(!strcmp(k,"rewind_interval")){ int n=atoi(v); if(n>=1) g_rewind_interval=n; }
+  else if(!strcmp(k,"rewind_max_mb")){ int n=atoi(v); if(n>=16) g_rewind_max_mb=n; }
+  else if(!strcmp(k,"load_state")) strncpy(g_load_state,v,sizeof g_load_state-1);
+}

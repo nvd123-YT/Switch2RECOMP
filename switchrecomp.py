@@ -30,7 +30,7 @@ import nxloader, codegen
 
 RT = os.path.join(HERE, 'runtime')
 RUNTIME_SRC = ['plat', 'mem', 'kernel', 'ipc', 'svc_core', 'audio', 'svc_hid', 'svc_fs', 'svc_vi', 'nvdrv', 'svc_ns2', 'sm86', 'gpu', 'gpu_engines',
-               'gpu_3d', 'loader', 'main', 'nvn_hook', 'nvn_glue']
+               'gpu_3d', 'loader', 'main', 'nvn_hook', 'nvn_glue', 'savestate']
 ABI = 1
 # portable compilers next to us: tcc\, the GCC package (gcc\), w64devkit
 CC_DIRS = [os.path.join(HERE, *d) for d in (('tcc',), ('tools', 'tcc'), ('gcc', 'bin'), ('gcc', 'Library', 'bin'),
@@ -65,6 +65,8 @@ def find_cc(pref=None, target_win=False):
     if target_win:
         # windows: prefer the bundled tcc\, builds in seconds
         cands = (['tcc'] if exe else []) + ['x86_64-w64-mingw32-gcc', 'gcc', 'clang', 'tcc']
+    elif sys.platform == 'darwin':
+        cands = ['clang', 'gcc', 'cc', 'tcc']   # macOS: gcc is clang in disguise anyway, say so
     else:
         cands = ['gcc', 'clang', 'cc', 'tcc']
     for c in cands:
@@ -265,16 +267,40 @@ def elf_stack_not_exec(path):
         f.write(struct.pack('<H', phnum + 1))
 
 
-def runtime_path(target_win, backend):
-    return os.path.join(HERE, 'bin', 'runtime_%s_%s%s' % ('win64' if target_win else 'linux', backend,
+def runtime_path(target_win, backend, mac=False):
+    return os.path.join(HERE, 'bin', 'runtime_%s_%s%s' % ('win64' if target_win else 'macos' if mac else 'linux', backend,
                                                            '.exe' if target_win else ''))
 
 
-def build_runtime(cc, out, target_win, backend, say, opt='2'):
+def sdl2_flags():
+    """compile/link flags for the sdl2 backend (macOS): sdl2-config on PATH, else $SDL2_PREFIX, else the usual prefixes"""
+    import subprocess as sp
+    cfg = shutil.which('sdl2-config')
+    cands = []
+    if cfg: cands.append(cfg)
+    if os.environ.get('SDL2_PREFIX'): cands.append(os.path.join(os.environ['SDL2_PREFIX'], 'bin', 'sdl2-config'))
+    cands += ['/opt/homebrew/bin/sdl2-config', '/usr/local/bin/sdl2-config', os.path.expanduser('~/Tools/SDL2-install/bin/sdl2-config')]
+    for c in cands:
+        if os.path.isfile(c):
+            try:
+                fl = sp.run([c, '--cflags', '--libs'], capture_output=True, text=True, timeout=10)
+                if fl.returncode == 0 and fl.stdout.strip(): return fl.stdout.split()
+            except Exception: pass
+    # fall back to plain -I/-L guesses so a manual SDL2_PREFIX still works
+    p = os.environ.get('SDL2_PREFIX', '')
+    homebrew = '/opt/homebrew' if os.path.isdir('/opt/homebrew/include/SDL2') else '/usr/local'
+    for base in [p, homebrew] if p else [homebrew]:
+        if base and os.path.isdir(os.path.join(base, 'include', 'SDL2')):
+            return ['-I' + os.path.join(base, 'include', 'SDL2'), '-L' + os.path.join(base, 'lib'), '-lSDL2',
+                    '-Wl,-rpath,' + os.path.join(base, 'lib')]
+    return None
+
+
+def build_runtime(cc, out, target_win, backend, say, opt='2', mac=False):
     if is_tcc(cc):
         # bcn, SPIRV-Cross and OpenH264 are C++
         raise SystemExit('TCC cannot build the runtime: build it once with GCC (--build-runtime --cc gcc), '
-                         'or use the prebuilt one from the release (%s).' % os.path.relpath(runtime_path(target_win, backend), HERE))
+                         'or use the prebuilt one from the release (%s).' % os.path.relpath(runtime_path(target_win, backend, mac), HERE))
     gl = backend != 'headless'
     extra = ['gpu_gl', 'gl_load', 'shader', 'shader_proc', 'astc', 'glq', 'glq_gen'] if gl else ['gpu_nogl', 'shader_proc']
     srcs = [os.path.join(RT, s + '.c') for s in RUNTIME_SRC + extra] + [os.path.join(RT, 'backend_%s.c' % backend), os.path.join(RT, 'entry.c')]
@@ -297,16 +323,26 @@ def build_runtime(cc, out, target_win, backend, say, opt='2'):
     h264_libs = [os.path.join(oh, 'libdecoder.a'), os.path.join(oh, 'libcommon.a')]
     if not all(os.path.isfile(lib) for lib in h264_libs):
         h264_libs = [os.path.join(oh, 'libopenh264.a')]
-    h264 = all(os.path.isfile(lib) for lib in h264_libs) and backend in ('win32', 'x11', 'headless')
+    h264 = all(os.path.isfile(lib) for lib in h264_libs) and backend in ('win32', 'x11', 'headless', 'sdl2') and not mac
     srcs += [os.path.join(RT, 'host1x.c')]
-    if not target_win: srcs += [os.path.join(RT, 'glibc_compat.c')]   # runs on glibc 2.34+ (Ubuntu 22.04, Debian 12)
+    if not target_win and not mac: srcs += [os.path.join(RT, 'glibc_compat.c')]   # runs on glibc 2.34+ (Ubuntu 22.04, Debian 12); macOS libc has no glibc to compat with
     # hwopus: libopus (BSD), same rule as OpenH264
     op = os.path.join(RT, 'opus', 'win' if target_win else 'lin')
-    opus = os.path.isfile(os.path.join(op, 'libopus.a')) and backend in ('win32', 'x11', 'headless')
+    opus = os.path.isfile(os.path.join(op, 'libopus.a')) and backend in ('win32', 'x11', 'headless', 'sdl2') and not mac
     # VP9 WebM movies: indexed from RomFS and decoded with libvpx (BSD), linked when runtime/vp9/<os>/libvpx.a exists
     vp = os.path.join(RT, 'vp9', 'win' if target_win else 'lin')
-    vp9 = os.path.isfile(os.path.join(vp, 'libvpx.a')) and backend in ('win32', 'x11', 'headless')
-    cmd = [cc] + ([] if target_win else ['-std=gnu17']) + ['-O' + opt, '-w', '-fno-strict-aliasing', '-Wl,-S', '-I', RT, '-I', os.path.join(RT, 'bcn'), '-I', os.path.join(RT, 'spvc'), '-I', os.path.join(RT, 'oh264', 'include'), '-I', os.path.join(RT, 'opus', 'include')] + srcs + ['-o', out]
+    vp9 = os.path.isfile(os.path.join(vp, 'libvpx.a')) and backend in ('win32', 'x11', 'headless', 'sdl2') and not mac
+    if mac:
+        # clang rejects -std=gnu17 for the C++ files (bcn) in the same invocation gcc accepts: build those first
+        incs = ['-I', RT, '-I', os.path.join(RT, 'bcn'), '-I', os.path.join(RT, 'spvc'), '-I', os.path.join(RT, 'oh264', 'include'), '-I', os.path.join(RT, 'opus', 'include')]
+        objs = []
+        for s in [x for x in srcs if x.endswith('.cpp')]:
+            o = out + '.' + os.path.splitext(os.path.basename(s))[0] + '.o'
+            err = run_cc([cc, '-std=gnu++17', '-O' + opt, '-w'] + incs + ['-c', s, '-o', o], cc)
+            if err: raise SystemExit('Runtime build failed:\n' + err[-4000:])
+            objs.append(o)
+        srcs = [x for x in srcs if not x.endswith('.cpp')] + objs
+    cmd = [cc] + ([] if target_win else ['-std=gnu17']) + ['-O' + opt, '-w', '-fno-strict-aliasing'] + ([] if mac else ['-Wl,-S']) + ['-I', RT, '-I', os.path.join(RT, 'bcn'), '-I', os.path.join(RT, 'spvc'), '-I', os.path.join(RT, 'oh264', 'include'), '-I', os.path.join(RT, 'opus', 'include')] + srcs + ['-o', out]
     if target_win and backend == 'win32': cmd += ['-DSWR_RECORD_AUDIO']
     if not h264: cmd += ['-DSWR_NO_H264']
     if not opus: cmd += ['-DSWR_NO_OPUS']
@@ -327,6 +363,13 @@ def build_runtime(cc, out, target_win, backend, say, opt='2'):
     if target_win:
         cmd += ['-static', '-lgdi32', '-lwinmm', '-luser32', '-lopengl32', '-lcomdlg32', '-lshell32', '-mwindows' if backend == 'win32' else '-mconsole']
         if backend == 'win32': cmd += ['-lmfplat', '-lmfreadwrite', '-lmfuuid', '-lole32']
+    elif mac:
+        # mach-o: no -ldl/-rdynamic, and weak undefined symbols (the optional static module link) need dynamic_lookup
+        cmd += ['-mmacosx-version-min=13.0', '-lpthread', '-lm', '-undefined', 'dynamic_lookup']
+        if backend == 'sdl2':
+            sdl = sdl2_flags()
+            if not sdl: raise SystemExit('SDL2 not found for the sdl2 backend: install it (brew install sdl2) or set SDL2_PREFIX.')
+            cmd += sdl
     else:
         cmd += ['-lpthread', '-ldl', '-lm', '-rdynamic']
         if backend == 'x11': cmd += ['-lX11', '-lGL']
@@ -432,8 +475,8 @@ def main():
     ap.add_argument('-O', default='2', help='optimization level (0-3)')
     ap.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
     ap.add_argument('--chunk', type=int, default=30000, help='instructions per C file')
-    ap.add_argument('--target', choices=['auto', 'win64', 'linux'], default='auto')
-    ap.add_argument('--backend', choices=['auto', 'win32', 'x11', 'headless'], default='auto')
+    ap.add_argument('--target', choices=['auto', 'win64', 'linux', 'macos'], default='auto')
+    ap.add_argument('--backend', choices=['auto', 'win32', 'x11', 'sdl2', 'headless'], default='auto')
     ap.add_argument('--native', action='store_true', help='optimize for THIS processor (-march=native)')
     ap.add_argument('--no-build', action='store_true', help='only generate the C code and copy the game data')
     ap.add_argument('--keep-c', action='store_true', help=argparse.SUPPRESS)   # the C is always kept, for rebuilds
@@ -444,15 +487,16 @@ def main():
     a = ap.parse_args()
     say = (lambda m: None) if a.quiet else (lambda m: print(m, flush=True))
     target_win = a.target == 'win64' or (a.target == 'auto' and sys.platform.startswith('win'))
-    backend = a.backend if a.backend != 'auto' else ('win32' if target_win else 'x11')
+    mac = a.target == 'macos' or (a.target == 'auto' and sys.platform == 'darwin')
+    backend = a.backend if a.backend != 'auto' else ('win32' if target_win else 'sdl2' if mac else 'x11')
     if a.build_runtime:
         cc = find_cc(a.cc, target_win)
         if not cc: raise SystemExit('C compiler not found: %s' % (a.cc or 'gcc'))
-        out = runtime_path(target_win, backend)
+        out = runtime_path(target_win, backend, mac)
         os.makedirs(os.path.dirname(out), exist_ok=True)
         check_writable(out)
         say('Compiling the runtime (%s) with %s...' % (backend, os.path.basename(cc)))
-        build_runtime(cc, out, target_win, backend, say, a.O)
+        build_runtime(cc, out, target_win, backend, say, a.O, mac)
         say('Done: %s' % out)
         return
     if not a.input: ap.error('the game folder or .nro file is required')
@@ -514,12 +558,12 @@ def main():
     if a.runtime:
         shutil.copyfile(a.runtime, exe)
     else:
-        pre = runtime_path(target_win, backend)
+        pre = runtime_path(target_win, backend, mac)
         if os.path.exists(pre):
             shutil.copyfile(pre, exe)
         else:
             say('Compiling the runtime (%s)...' % backend)
-            build_runtime(cc, exe, target_win, backend, say)
+            build_runtime(cc, exe, target_win, backend, say, mac=mac)
     if not target_win: os.chmod(exe, 0o755)
     say('Done: %s' % exe)
 

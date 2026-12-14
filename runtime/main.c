@@ -74,6 +74,11 @@ u64 guest_ns(void){
 
 static void vt_rebase(u64 r, double s){ g_vt_av=guest_ns_raw(r); g_vt_ar=r; g_vt_s=s; }
 
+/* savestate restore: guest time continues from the snapshot instead of jumping */
+void swr_time_rebase(u64 guest_ns_now){
+  if(!g_vt_mi){ g_t0=plat_ns()-guest_ns_now; return; }
+  pm_lock(&g_vt_m); g_vt_av=guest_ns_now; g_vt_ar=plat_ns()-g_t0; g_vt_max=guest_ns_now; pm_unlock(&g_vt_m); }
+
 static void vt_frame(void);
 void swr_vt_frame(void){ vt_frame(); }
 static void vt_frame(void){
@@ -175,7 +180,7 @@ static void ini_apply(const char* k, const char* v){
     else if(!strcmp(k,"smooth_recording")) g_opt_rec_smooth=atoi(v);
     else if(!strcmp(k,"recording_fps")){ g_opt_rec_fps=atoi(v); if(g_opt_rec_fps<15) g_opt_rec_fps=15; if(g_opt_rec_fps>60) g_opt_rec_fps=60; }
     else if(!strcmp(k,"fps_limit")){ g_opt_fps=atoi(v); if(g_opt_fps!=30 && g_opt_fps<60 && g_opt_fps!=0) g_opt_fps=60; }
-    else if(!strcmp(k,"resolution")){ g_opt_resf=(float)atof(v); if(g_opt_resf<0.25f) g_opt_resf=0.25f; if(g_opt_resf>4) g_opt_resf=4; }
+    else if(!strcmp(k,"resolution")){ g_opt_resf=(float)atof(v); if(g_opt_resf<0.25f) g_opt_resf=0.25f; if(g_opt_resf>8) g_opt_resf=8; }
     else if(!strcmp(k,"shadows")) g_opt_shadows=atoi(v);
     else if(!strcmp(k,"fps_target")){ /* 30/20: draw every 2nd/3rd frame at normal game speed, 120: frame generation x2 */
       extern int g_opt_frame_skip; extern void lsfg_ini(const char*, const char*); int t=atoi(v);
@@ -197,7 +202,10 @@ static void ini_apply(const char* k, const char* v){
        crashed way later reading it back */
     else if(!strcmp(k,"null_trap")){ g_opt_null_trap=atoi(v)==1; if(g_opt_null_trap && g_mem) plat_vm_readonly(g_mem,0x10000); }
     else if(!strcmp(k,"memory_gb")){ extern int g_opt_mem_gb; g_opt_mem_gb=atoi(v); }
+    else if(!strcmp(k,"mods")){ extern int g_opt_mods; g_opt_mods=atoi(v); }
+    else if(!strcmp(k,"aspect")){ extern int g_opt_aspect; g_opt_aspect= !strcmp(v,"fill")? 1 : !strcmp(v,"stretch")? 2 : (v[0]>='0' && v[0]<='9')? atoi(v) : 0; }
     else if(!strcmp(k,"heap_max_mb")){ extern u64 g_heap_max; g_heap_max=(u64)atoi(v)<<20; }
+    { extern void state_ini(const char*, const char*); state_ini(k,v); }
     { extern void lsfg_ini(const char*, const char*); lsfg_ini(k,v); }
     backend_ini(k,v); }
 
@@ -217,19 +225,22 @@ typedef struct { const char* title; const IniOpt* o; } IniSec;
 
 static const IniOpt INI_DISPLAY[]={
   {"docked","0","1 = TV mode (1920x1080 / 1600x900 games), 0 = handheld mode (1280x720)"},
+  {"aspect","keep","keep = letterboxed like the console, fill = cover the window (ultrawide, crops the edges), stretch = fill distorted"},
   {"fullscreen","1","1 = start in fullscreen (F11 or Alt+Enter toggles it in game)"},
   {"language","1","Game language: 0 Japanese, 1 English (US), 2 French, 3 German, 4 Italian, 5 Spanish,\n;   6 Chinese, 7 Korean, 8 Dutch, 9 Portuguese, 10 Russian, 11 Taiwanese, 12 English (UK),\n;   13 French (Canada), 14 Spanish (Latin America)"},
   {"keyboard_text","Player","What the on-screen keyboard answers when a game asks you to type something (names...)"},
   {NULL,NULL,NULL}};
 
 static const IniOpt INI_INPUT[]={
+  {"arrows_stick","0","1 = the arrow keys also drive the left stick (the d-pad bits stay set for menus)"},
+  {"keymap","","Extra keys on controller buttons, as Name:bit,... (8=ZL, 9=ZR, 0=A, 1=B, 2=X, 3=Y): ReMeat uses LShift:9"},
   {"mouse_right_stick","0","Right stick: 0 = IJKL, 1 = mouse (change with F1)"},
   {"mouse_sensitivity","1.00","Mouse sensitivity: F1 10%..500% goes from 5x to 1250x speed, on a curve so 100% stays close to before"},
   {"mouse_invert","0","Mouse inversion: 0 = normal, 1 = horizontal, 2 = vertical, 3 = both"},
   {NULL,NULL,NULL}};
 
 static const IniOpt INI_GRAPHICS[]={
-  {"resolution","1","Internal 3D resolution: 1 = native, 2 = double, 0.75 / 0.5 = faster (applies live)"},
+  {"resolution","1","Internal 3D resolution (upscale): 1 = native, 2 = double, up to 8, 0.75 / 0.5 = faster (applies live)"},
   {"dynamic_resolution","0","1 = lower the resolution automatically when the GPU can't keep up (down to dynamic_resolution_min)"},
   {"dynamic_resolution_min","0.6","Lowest internal resolution allowed by dynamic_resolution"},
   {"game_dynamic_resolution","0","1 = let the game lower its own resolution like on the console (0 = always full resolution)"},
@@ -266,13 +277,25 @@ static const IniOpt INI_REC[]={
   {"recording_fps","60","FPS of the exported video (constant)"},
   {NULL,NULL,NULL}};
 
+static const IniOpt INI_STATE[]={
+  {"state_slot","0","Save state slot for F9 (save) / F10 (load), kept in states/ next to the game"},
+  {"rewind","1","1 = keep a rolling rewind ring of snapshots (Shift+F10 steps back one snapshot at a time)"},
+  {"rewind_interval","5","Seconds between rewind snapshots"},
+  {"rewind_max_mb","512","Memory budget for the rewind ring; oldest snapshots drop past it"},
+  {"load_state","","Path to a state file to load as soon as the game starts (empty = none)"},
+  {NULL,NULL,NULL}};
+
+static const IniOpt INI_MODS[]={
+  {"mods","1","1 = apply loose RomFS mod packs from the mods/ folders next to the game and in its _data folder\n;   (each subfolder is one pack mirroring the romfs root, later packs win on the same path)"},
+  {NULL,NULL,NULL}};
+
 static const IniOpt INI_DBG[]={
   {"log","1","Log detail: 1 = normal, 2 = everything (slow)"},
   {"diag","0","1 = automatic diagnostic dumps (F5 always works)"},
   {"profile","0","1 = write profile.txt every 10 seconds (CPU profiler)"},
   {NULL,NULL,NULL}};
 
-static const IniSec INI_SECS[]={{"Display",INI_DISPLAY},{"Controls",INI_INPUT},{"Graphics",INI_GRAPHICS},{"Performance",INI_PERF},{"Frame generation",INI_FG},{"Audio",INI_AUDIO},{"Recording",INI_REC},{"Debug",INI_DBG},{NULL,NULL}};
+static const IniSec INI_SECS[]={{"Display",INI_DISPLAY},{"Controls",INI_INPUT},{"Graphics",INI_GRAPHICS},{"Performance",INI_PERF},{"Frame generation",INI_FG},{"Audio",INI_AUDIO},{"Recording",INI_REC},{"Mods",INI_MODS},{"Save states",INI_STATE},{"Debug",INI_DBG},{NULL,NULL}};
 
 static char g_ini_path[1400]; static u64 g_ini_mtime;
 
@@ -366,7 +389,9 @@ void vi_show_addr(u64 a, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt){
 
 /* ============================================================ code module */
 typedef const SwrModule* (*ModFn)(void);
-#if !defined(_WIN32)
+#if defined(__APPLE__)
+__attribute__((weak_import)) const SwrModule* swr_module_static(void);   /* mach-o links weak undefined only as weak_import */
+#elif !defined(_WIN32)
 __attribute__((weak)) const SwrModule* swr_module_static(void);
 #else
 const SwrModule* swr_module_static(void) __attribute__((weak));
@@ -460,7 +485,7 @@ int swr_main(int argc, char** argv){
     {extern void rec_watchdog(void); rec_watchdog(); }
 #endif
     {extern void swr_audout_tick(void); swr_audout_tick(); }
-    if(tick%60==0){ ini_poll(); { extern void nvn_census_tick(void); nvn_census_tick(); } }
+    if(tick%60==0){ ini_poll(); { extern void nvn_census_tick(void); nvn_census_tick(); } { extern void state_tick(void); state_tick(); } }
     { extern void kernel_heal_mutexes(void); kernel_heal_mutexes(); }
     /* bail out of the slow clock if nothing was presented for 3s */
     { static int lf=-1, still; if(g_vt_on && !g_rec_active){ if(g_frames!=lf){ lf=g_frames; still=0; } else if(++still==180){ vt_set(0); WARN("smooth recording: the game stopped presenting images; back to the normal clock\n"); } } else { lf=-1; still=0; } }

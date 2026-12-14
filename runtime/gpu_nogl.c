@@ -16,6 +16,8 @@ void r3d_draw_gl(GpuChannel* ch,int i,u32 t,u32 f,u32 c,u32 bv,u32 bi,u32 in){ (
 void r3d_cb_bind_gl(GpuChannel* ch,int s,u32 v){ (void)ch;(void)s;(void)v; }
 
 void gpu_gl_dump_rts(void){}
+void gpu_gl_state_quiesce(void){}
+void gpu_gl_state_reset(void){}
 
 void gpu_gl_rec_finish(void){}
 

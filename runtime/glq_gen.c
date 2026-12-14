@@ -592,6 +592,11 @@ T_glProgramUniform4fv r_glProgramUniform4fv;
 typedef struct { GLuint program; GLint location; GLsizei count; const GLfloat * value; } A_glProgramUniform4fv;
 static void e_glProgramUniform4fv(void* p){ A_glProgramUniform4fv* qa_=(A_glProgramUniform4fv*)p; r_glProgramUniform4fv(qa_->program, qa_->location, qa_->count, qa_->value); }
 void APIENTRY q_glProgramUniform4fv(GLuint program, GLint location, GLsizei count, const GLfloat * value){ if(t_glq_direct){ r_glProgramUniform4fv(program, location, count, value); return; } size_t ex_=q_al16(value? (size_t)(count*16) : 0); A_glProgramUniform4fv* qa_=(A_glProgramUniform4fv*)glq_alloc(sizeof(A_glProgramUniform4fv),ex_,e_glProgramUniform4fv); u8* d_=(u8*)(qa_+1); (void)d_; qa_->program=program; qa_->location=location; qa_->count=count; if(value){ size_t s_=(size_t)(count*16); memcpy(d_,value,s_); qa_->value=(const GLfloat *)d_; d_+=q_al16(s_); } else qa_->value=value; glq_commit(); }
+typedef void (APIENTRY *T_glProgramUniform1i)(GLuint program, GLint location, GLint v0);
+T_glProgramUniform1i r_glProgramUniform1i;
+typedef struct { GLuint program; GLint location; GLint v0; } A_glProgramUniform1i;
+static void e_glProgramUniform1i(void* p){ A_glProgramUniform1i* qa_=(A_glProgramUniform1i*)p; r_glProgramUniform1i(qa_->program, qa_->location, qa_->v0); }
+void APIENTRY q_glProgramUniform1i(GLuint program, GLint location, GLint v0){ if(t_glq_direct){ r_glProgramUniform1i(program, location, v0); return; } A_glProgramUniform1i* qa_=(A_glProgramUniform1i*)glq_alloc(sizeof(A_glProgramUniform1i),0,e_glProgramUniform1i); qa_->program=program; qa_->location=location; qa_->v0=v0; glq_commit(); }
 typedef GLboolean (APIENTRY *T_glIsEnabled)(GLenum cap);
 T_glIsEnabled r_glIsEnabled;
 GLboolean APIENTRY q_glIsEnabled(GLenum cap);
@@ -851,6 +856,7 @@ const GlqEnt g_glq_tab[]={
  {"glDeleteProgram",(void**)&r_glDeleteProgram,(void*)q_glDeleteProgram,(void**)&p_glDeleteProgram},
  {"glCopyBufferSubData",(void**)&r_glCopyBufferSubData,(void*)q_glCopyBufferSubData,(void**)&p_glCopyBufferSubData},
  {"glProgramUniform4fv",(void**)&r_glProgramUniform4fv,(void*)q_glProgramUniform4fv,(void**)&p_glProgramUniform4fv},
+ {"glProgramUniform1i",(void**)&r_glProgramUniform1i,(void*)q_glProgramUniform1i,(void**)&p_glProgramUniform1i},
  {"glIsEnabled",(void**)&r_glIsEnabled,(void*)q_glIsEnabled,(void**)&p_glIsEnabled},
  {"glGenerateMipmap",(void**)&r_glGenerateMipmap,(void*)q_glGenerateMipmap,(void**)&p_glGenerateMipmap},
  {"glClipControl",(void**)&r_glClipControl,(void*)q_glClipControl,(void**)&p_glClipControl},

@@ -137,6 +137,7 @@ int  guest_span_writable(u64 addr, u64 size, u64 alignment);
 int  mem_set_state(u64 addr, u64 size, u32 state, u32 perm);
 int  mem_set_attr(u64 addr, u64 size, u32 mask, u32 attr);
 u64  mem_find_free(u64 lo, u64 hi, u64 size, u64 align);
+void mem_blocks_each(void (*cb)(u64 addr, u64 size, u32 state, u32 perm, void* arg), void* arg);   /* savestates */
 u64  kmem_alloc(u64 size, u32 state, u32 perm);                   /* reserved for the kernel */
 u64  mem_heap_set(u64 size);
 extern u64 g_heap_size, g_heap_max;
@@ -180,6 +181,7 @@ struct KThread {
   u64 cpu_ns0;
   int is_main;
   void* jmpbuf;
+  plat_jmpbuf jb; int jb_set; int state_new;   /* savestate restore lands here (thread_body's setjmp); state_new: recreated by a restore, start at resume */
   u64 sleep_lr, sleep_n, sleep_x[31];   /* for threads.txt: catches SleepThread polling loops */
   struct { u32 imm, res, n, h0; u64 lr, a[4]; } svc_hist[24]; u32 svc_hist_n;   /* threads.txt: this thread's last SVCs */
   void* host;                  /* host thread handle: the stall dump samples where it runs */
@@ -204,6 +206,19 @@ KThread* kthread_cur(void);
 KThread* kthread_create(u64 entry, u64 arg, u64 stack_top, int prio, int core);
 void   kthread_start(KThread* t);
 void   kernel_run_main(u64 entry, u64 stack_size, int prio, int core);
+/* savestates (savestate.c): park every guest thread at an SVC boundary (or in a kernel wait), snapshot or
+   restore all of them, then let them go. kernel_state_restore_resume longjmps the parked ones back to
+   thread_body with the restored CPU state */
+extern volatile int g_state_req;   /* 0 run, 1 parking, 2 restoring (applied by the caller), 3 go */
+int    kernel_state_park_all(int timeout_ms);   /* 0 ok (threads stay parked), -1 timeout (threads resumed) */
+void   kernel_state_resume_all(void);           /* after a capture: threads continue the SVC they parked at */
+void   kernel_state_restore_resume(void);       /* after a restore was applied: longjmp everyone to thread_body */
+int    kernel_state_collect(KThread** out, int max);   /* running guest threads, for the snapshot */
+KThread* kernel_state_find(u64 id);
+KThread* kernel_state_create_saved(u64 id, u64 entry, u64 arg, u64 stack_top, int prio, int core);   /* not started yet */
+typedef struct { u64 id, entry, arg, stack_top, tls; i32 prio, core, ideal; u64 affinity; CPU cpu; } StateThread;
+int    kernel_state_snapshot_threads(StateThread* out, int max);   /* current running threads + parked ones, CPUs copied */
+void   kernel_state_restore_threads(const StateThread* in, int n); /* applies CPUs, marks extras pc=0, creates missing (unstarted) */
 void   swr_svc(CPU* c, u32 imm);
 extern PMutex g_klock;
 extern u64 g_title_id;

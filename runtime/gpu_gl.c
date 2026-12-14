@@ -45,7 +45,7 @@ static float fabsf_(float x){ return x<0? -x : x; }
 u32 fmt_bpp_2d(u32 f);
 
 /* ============================================================ work queue */
-enum { WK_SUBMIT, WK_PRESENT_CPU, WK_PRESENT_ADDR, WK_SHOT, WK_SYNC, WK_DUMP };
+enum { WK_SUBMIT, WK_PRESENT_CPU, WK_PRESENT_ADDR, WK_SHOT, WK_SYNC, WK_DUMP, WK_RESET };
 
 typedef struct { int kind; u64* ent; u32 n, syncpt, incs, wait_id, wait_val; u32* px; int w,h; u64 addr; u32 fmt; PCond* done_cv; volatile int* done; char path[256]; u64 result; u64 sub_ns; } Work;
 
@@ -64,9 +64,22 @@ static GLuint compile(GLenum type, const char* src, char* err, int errn){
   GLuint s=glCreateShader(type); glShaderSource(s,1,&src,NULL); glCompileShader(s); GLint ok=0; glGetShaderiv(s,GL_COMPILE_STATUS,&ok);
   if(!ok){ if(err) glGetShaderInfoLog(s,errn,NULL,err); glDeleteShader(s); return 0; } return s; }
 
+/* GLSL 4.10 (macOS) has no layout(binding=): shader.c leaves the qualifiers off there, so the bindings the
+   qualifiers used to carry are set here from the shader info (S<stage>_tex<idx> samplers to their texture units,
+   S<stage>_CB<idx> blocks to slot*18+idx, SWR_RS to g_rs_binding) */
+typedef struct Sh Sh;
+static void prog_bind_410_sh(GLuint p, const Sh* s);
+static void prog_bind_410(GLuint p, const Sh* vs, const Sh* fs){
+  extern int g_glsl_version;
+  if(!p || g_glsl_version>=420) return;
+  if(vs) prog_bind_410_sh(p,vs);
+  if(fs) prog_bind_410_sh(p,fs);
+}
+
 static GLuint link2(GLuint a, GLuint b, GLuint c3){
   GLuint p=glCreateProgram(); if(a) glAttachShader(p,a); if(b) glAttachShader(p,b); if(c3) glAttachShader(p,c3); glLinkProgram(p);
-  GLint ok=0; glGetProgramiv(p,GL_LINK_STATUS,&ok); if(!ok){ char log[2048]; glGetProgramInfoLog(p,2048,NULL,log); WARN("GL link: %s\n",log); return 0; } return p; }
+  GLint ok=0; glGetProgramiv(p,GL_LINK_STATUS,&ok); if(!ok){ char log[2048]; glGetProgramInfoLog(p,2048,NULL,log); WARN("GL link: %s\n",log); return 0; }
+  prog_bind_410(p,NULL,NULL); return p; }
 
 /* ============================================================ formats */
 typedef struct { GLenum ifmt, fmt, type; u8 bpp, bw, bh, compressed, depth, is_int, astc, dec, tobc; } GlFmt;
@@ -1021,6 +1034,28 @@ typedef struct { u64 gva, cpu; u32 key2, epoch, chk; int stage; Sh* s; } ShA;
 static int g_ww; static int ww_dirty(u64 ga, u64 len, u32 since);
 
 static ShA sha[4096]; static u64 st_sh_fast;
+
+/* texture unit for a stage's i-th sampler: the packed slot*32+idx scheme needs 80+ units, macOS GL 4.1 has 16,
+   so there VS gets 0..7 and every other stage shares 8.. (overlaps are logged by the caller paths that care) */
+static int tex_unit_of(int stage, int i){
+  extern int g_glsl_version;
+  if(g_glsl_version>=420) return (stage==0? 0 : stage==4? 1 : 2)*32+i;
+  return (stage==0? 0 : 8)+i;
+}
+
+/* see prog_bind_410: one stage's sampler units and constant-buffer bindings, set by name */
+static void prog_bind_410_sh(GLuint p, const Sh* s){
+  extern int g_rs_binding;
+  int stage=s->stage, slot= stage==0? 0 : stage==4? 1 : 2;
+  for(int i=0;i<s->si.ntex;i++){ char name[64]; snprintf(name,sizeof name,"S%d_tex%d",stage,i);
+    GLint loc=glGetUniformLocation(p,name); if(getenv("SWR_BINDDBG")) fprintf(stderr,"bind410 %s loc=%d unit=%d\n",name,(int)loc,tex_unit_of(stage,i));
+    if(loc>=0) glProgramUniform1i(p,loc,tex_unit_of(stage,i)); }
+  for(int i=0;i<18;i++) if((s->si.cbuf_mask>>i)&1){ if(s->si.cbuf_ssbo_mask&(1u<<i)) continue;   /* SSBOs do not exist in 410 */
+    char name[64]; snprintf(name,sizeof name,"S%d_CB%d",stage,i);
+    GLint bi=(GLint)glGetUniformBlockIndex(p,name); if(getenv("SWR_BINDDBG")) fprintf(stderr,"bind410 %s block=%d binding=%d\n",name,(int)bi,slot*18+i);
+    if(bi>=0) glUniformBlockBinding(p,(GLuint)bi,(GLuint)(slot*18+i)); }
+  if(stage==4 && s->si.uses_position_in){ GLint bi=(GLint)glGetUniformBlockIndex(p,"SWR_RS"); if(bi>=0) glUniformBlockBinding(p,(GLuint)bi,(GLuint)g_rs_binding); }
+}
 static int g_sh_bind; static u32* g_last_r3d; static u32 g_gs_input_vertices;
 static int sh_cb_read(u32 idx, u32 off, u32* out);
 static void sh_dump_cbs(u64 h);
@@ -1192,6 +1227,7 @@ static GLuint prog_finish(Sh* vs, Sh* fs, GLuint p){
       snprintf(fp,sizeof fp,"captures/failed/%016llx_fs.glsl",(unsigned long long)fs->hash); f=fopen(fp,"w"); if(f){ fputs(fs->src,f); fclose(f); } }
     return 0; }
   pack_add(key,vs,fs);
+  prog_bind_410(p,vs,fs);
   if(g_pcache){ GLint len=0; glGetProgramiv(p,GL_PROGRAM_BINARY_LENGTH,&len);
     if(len>0){ void* b=malloc(len); GLenum fmt=0; GLsizei got=0; p_glGetProgramBinary(p,len,&got,&fmt,b);
       if(got>0){ FILE* f=fopen(path,"wb"); if(f){ u32 fm=fmt, ln=(u32)got; fwrite(&fm,4,1,f); fwrite(&ln,4,1,f); fwrite(b,1,got,f); fclose(f); } } free(b); } }
@@ -1367,7 +1403,7 @@ static void shader_worker(void* arg){
         char path[160]; snprintf(path,sizeof path,"shader_cache/%s_%s%016llx.bin",g_pc_tag,j->sep? "s" : "",(unsigned long long)j->key);
         if(got>0){ FILE* f=fopen(path,"wb"); if(f){ u32 fm=fmt, ln=(u32)got; fwrite(&fm,4,1,f); fwrite(&ln,4,1,f); fwrite(bb,1,got,f); fclose(f); } } free(bb); } }
     glDeleteShader(a); if(b) glDeleteShader(b);   /* flagged for deletion, freed together with the program */
-    if(p) job_locs(j,p);
+    if(p){ job_locs(j,p); }
     if(p && !j->keep){ glDeleteProgram(p); p=0; }
     glFinish();
     { u64 dt=plat_ns()-tc0; __atomic_add_fetch(&g_cmp_ns,dt,__ATOMIC_RELAXED); __atomic_add_fetch(&g_cmp_n,1,__ATOMIC_RELAXED); if(dt>g_cmp_max) g_cmp_max=dt; }
@@ -1453,7 +1489,7 @@ static int sh_sep_ready(Sh* s){
     if(len>0){ void* bb=malloc(len); GLenum fmt=0; GLsizei got=0; p_glGetProgramBinary(p,len,&got,&fmt,bb);
       char path[160]; snprintf(path,sizeof path,"shader_cache/%s_s%016llx.bin",g_pc_tag,(unsigned long long)key);
       if(got>0){ FILE* f=fopen(path,"wb"); if(f){ u32 fm=fmt, ln=(u32)got; fwrite(&fm,4,1,f); fwrite(&ln,4,1,f); fwrite(bb,1,got,f); fclose(f); } } free(bb); } }
-  free(j); s->sp=p; s->sps= p? 2 : 3; sh_uloc(s); if(p) pack_add_sh(key,s); return 1; }
+  free(j); s->sp=p; s->sps= p? 2 : 3; if(p) prog_bind_410_sh(p,s); sh_uloc(s); if(p) pack_add_sh(key,s); return 1; }
 
 static void sep_init(void){
   g_sep=0; if(getenv("SWR_NO_SEP") || !p_glProgramParameteri) goto out;
@@ -2345,7 +2381,10 @@ static void bind_textures(GpuChannel* ch, int stage, Sh* s, GLuint prog){
     Tex* t=tex_from_tic(tic);
     /* TMML answers for the game's size: a virtual texture kept without its top mips adds them back, or MKW picks
        its terrain pages 4 mips too low (SWR_NO_VT_LOD=1 turns it off) */
-    if(st->lod_query){ static int off=-1; if(off<0) off=getenv("SWR_NO_VT_LOD")!=NULL; float v[4]={t && !off? (float)t->skip : 0,0,0,0}; glProgramUniform4fv(prog,256+slot*32+i,1,v); }
+    if(st->lod_query){ static int off=-1; if(off<0) off=getenv("SWR_NO_VT_LOD")!=NULL; float v[4]={t && !off? (float)t->skip : 0,0,0,0};
+      extern int g_glsl_version;
+      if(g_glsl_version>=420) glProgramUniform4fv(prog,256+slot*32+i,1,v);
+      else { char nm[64]; snprintf(nm,sizeof nm,"S%d_lod%d",stage,i); GLint lc=glGetUniformLocation(prog,nm); if(lc>=0) glUniform4fv(lc,1,v); } }
     /* SMO's bloom reads one mip of a chain it renders level by level, with the sampler clamped to that level (min
        LOD = max LOD = L). we bind that level's own render target instead of going through the chain, on some
        drivers the level copies come back as garbage (blue screen) */
@@ -2363,7 +2402,7 @@ static void bind_textures(GpuChannel* ch, int stage, Sh* s, GLuint prog){
           lv->last_used=g_frame; t= lv->w==lw? lv : rt_crop(lv,lw,lh); tsc[2]&=~0xFFFFFFu;
           static int said; if(!said){ said=1; LOG("gpu: mip %u of %ux%u read from its own render target (sampler pinned to that level)\n",L,lv->w,lv->h); } } } }
     t=tex_feedback(t);
-    int unit=(stage==0? 0 : stage==4? 1 : 2)*32+i; if(!mb) glActiveTexture(GL_TEXTURE0+unit);
+    int unit=tex_unit_of(stage,i); if(!mb) glActiveTexture(GL_TEXTURE0+unit);
     /* the shader's sampler type wins */
     GLenum want= st->type==2? GL_TEXTURE_3D : st->type==3? (st->array? GL_TEXTURE_CUBE_MAP_ARRAY : GL_TEXTURE_CUBE_MAP) : st->array? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
     tids[i]=0;
@@ -3179,8 +3218,12 @@ void r3d_clear_gl(GpuChannel* ch, u32 v){ if(!swr_render_enabled(ch->r3d)) retur
 static GLuint g_blit_prog, g_cpu_tex; static int g_cpu_w, g_cpu_h;
 static GLuint g_last_present_tex; static int g_last_flip, g_last_w, g_last_h; static int g_last_is_rt;
 static u64 g_present_guest_ns; /* when the game presented it, before the GPU queue delay */
-static const char* BLIT_VS="#version 430 core\nout vec2 uv; uniform vec4 xf; void main(){ vec2 p=vec2((gl_VertexID&1)*2.0-1.0,(gl_VertexID>>1)*2.0-1.0); uv=(p*0.5+0.5)*xf.zw+xf.xy; gl_Position=vec4(p,0.0,1.0); }";
-static const char* BLIT_FS="#version 430 core\nin vec2 uv; out vec4 o; layout(binding=0) uniform sampler2D t; void main(){ o=vec4(texture(t,uv).rgb,1.0); }";
+/* version-templated at startup (macOS GL is 4.1: no #version 430 and no layout(binding=) there; the sampler
+   defaults to unit 0, which is where every blit binds its texture) */
+static char BLIT_VS[512], BLIT_FS[512];
+static void blit_src_init(void){ extern int g_glsl_version;
+  snprintf(BLIT_VS,sizeof BLIT_VS,"#version %d core\nout vec2 uv; uniform vec4 xf; void main(){ vec2 p=vec2((gl_VertexID&1)*2.0-1.0,(gl_VertexID>>1)*2.0-1.0); uv=(p*0.5+0.5)*xf.zw+xf.xy; gl_Position=vec4(p,0.0,1.0); }",g_glsl_version);
+  snprintf(BLIT_FS,sizeof BLIT_FS,"#version %d core\nin vec2 uv; out vec4 o; %s uniform sampler2D t; void main(){ o=vec4(texture(t,uv).rgb,1.0); }",g_glsl_version,g_glsl_version>=420? "layout(binding=0)" : ""); }
 volatile i32 g_vi_crop[4]; volatile u32 g_vi_transform;   /* crop/transform from QueueBuffer */
 #ifdef _WIN32
 /* ============================================================ F7 recorder
@@ -3374,7 +3417,10 @@ static void shot8_capture(GLuint tex, const float* xf, int tw, int th){
   glBindBuffer(GL_PIXEL_PACK_BUFFER,0); glBindFramebuffer(GL_FRAMEBUFFER,0);
   g_s8_sync=p_s8fs(GL_SYNC_GPU_COMMANDS_COMPLETE,0); glFlush(); }
 
-/* blit a texture to the window, 16:9 letterboxed. xf = uv transform (crop/flip) */
+/* blit a texture to the window. aspect= (ini): keep = letterboxed like the console (default), fill = cover the
+   window and crop the overflow (ultrawide without bars; the viewport goes negative and GL clips it), stretch =
+   fill the window distorted. xf = uv transform (crop/flip) */
+int g_opt_aspect;   /* 0 keep, 1 fill, 2 stretch */
 static void screen_quad(GLuint tex, const float* xf, int tw, int th){
   int ww,wh; backend_window_size(&ww,&wh);
   glBindFramebuffer(GL_FRAMEBUFFER,0); glDisable(GL_SCISSOR_TEST); glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_STENCIL_TEST);
@@ -3383,6 +3429,10 @@ static void screen_quad(GLuint tex, const float* xf, int tw, int th){
   glColorMaski(0,1,1,1,1);
   glViewport(0,0,ww,wh); glClearColor(0,0,0,1); glClear(GL_COLOR_BUFFER_BIT);
   int dw=ww, dh=ww*th/(tw?tw:1); if(dh>wh){ dh=wh; dw=wh*tw/(th?th:1); }
+  if(g_opt_aspect==2){ dw=ww; dh=wh; }
+  else if(g_opt_aspect==1){ /* cover: scale so both axes reach the window edges, centered (negative offset crops) */
+    double s1=(double)ww/(tw?tw:1), s2=(double)wh/(th?th:1), s= s1>s2? s1 : s2;
+    dw=(int)(tw*s+0.5); dh=(int)(th*s+0.5); if(dw<ww) dw=ww; if(dh<wh) dh=wh; }
   glViewport((ww-dw)/2,(wh-dh)/2,dw,dh);
   glUseProgram(g_blit_prog); g_pipe_on=0; glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,tex); glBindSampler(0,0);
   glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
@@ -3562,6 +3612,28 @@ static void do_screenshot(const char* path){
   if(path){ char p[300]; snprintf(p,sizeof p,"%s.ppm",path); FILE* f=fopen(p,"wb");
     if(f){ fprintf(f,"P6\n%d %d\n255\n",w,h); for(int y=0;y<h;y++){ int sy= g_last_flip? y : h-1-y; for(int x=0;x<w;x++) fwrite(px+((size_t)sy*w+x)*4,1,3,f); } fclose(f); } }
   free(px); g_last_shot_hash=hh; }
+
+/* savestate restore (savestate.c): guest memory just went back in time, so every texture this thread made from
+   it is wrong now. free them all (they come back from the restored memory on next use), drop the pushbuffer
+   parser state mid-batch, and bump the epochs the caches key on */
+static void do_gpu_reset(void){
+  cs_flush_pending();
+  for(int k=0;k<TEXH;k++){ Tex* t; while((t=texh[k])){ texh[k]=t->next; tex_free(t); } }
+  memset(g_rt,0,sizeof g_rt); g_zt=NULL; g_view_rt=NULL; g_last_present_tex=0; g_fb_sig_ok=0; g_pipe_on=0; g_nrt=0;
+  mb_reset(); memset(g_tdc,0,sizeof g_tdc); g_tmap_gen++; g_submit_epoch++;
+  for(int i=0;i<g_gpu.nchan;i++){ GpuChannel* ch=g_gpu.chan[i]; if(ch){ ch->pb_k=ch->pb_cnt=ch->pb_sub=ch->pb_mode=0; ch->stop=0; } }
+  state_dirty();
+}
+
+/* queue a marker and wait until the GPU thread has run everything queued before it (savestate capture) */
+static void gpu_qsync(int kind){
+  if(!g_gl) return;
+  static u32 seq; u32 my=++seq;
+  Work k; memset(&k,0,sizeof k); k.kind=kind; k.n=my; q_push(&k);
+  u64 t0=plat_ns(); while((i32)(__atomic_load_n(&g_shot_done,__ATOMIC_SEQ_CST)-my)<0 && plat_ns()-t0<30000000000ull) plat_sleep_ns(2000000);
+}
+void gpu_gl_state_quiesce(void){ gpu_qsync(WK_SYNC); }
+void gpu_gl_state_reset(void){ gpu_qsync(WK_RESET); }
 
 /* debug: dump the recently used RTs to screenshots/ with some stats */
 static void dump_rts(void){
@@ -3772,10 +3844,12 @@ static void splash_play(double secs){
   glPixelStorei(GL_UNPACK_ALIGNMENT,1); glPixelStorei(GL_UNPACK_ROW_LENGTH,0); glTexSubImage2D(GL_TEXTURE_2D,0,0,0,SPLASH_W,SPLASH_H,GL_RED,GL_UNSIGNED_BYTE,px); free(px);
   glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
   glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
-  static const char* vs="#version 430 core\nuniform float sc; out vec2 uv; void main(){ vec2 p=vec2(float(gl_VertexID&1)*2.0-1.0,float(gl_VertexID>>1)*2.0-1.0);"
-    " uv=(vec2(p.x*0.5+0.5,0.5-p.y*0.5)-0.5)/sc+0.5; gl_Position=vec4(p,0.0,1.0); }";
-  static const char* fs="#version 430 core\nuniform float a; layout(binding=0) uniform sampler2D t; in vec2 uv; out vec4 o;"
-    " void main(){ float v= any(lessThan(uv,vec2(0.0))) || any(greaterThan(uv,vec2(1.0)))? 0.0 : texture(t,uv).r; o=vec4(vec3(v*a),1.0); }";
+  static char vs[512], fs[512];
+  { extern int g_glsl_version;
+    snprintf(vs,sizeof vs,"#version %d core\nuniform float sc; out vec2 uv; void main(){ vec2 p=vec2(float(gl_VertexID&1)*2.0-1.0,float(gl_VertexID>>1)*2.0-1.0);"
+      " uv=(vec2(p.x*0.5+0.5,0.5-p.y*0.5)-0.5)/sc+0.5; gl_Position=vec4(p,0.0,1.0); }",g_glsl_version);
+    snprintf(fs,sizeof fs,"#version %d core\nuniform float a; %s uniform sampler2D t; in vec2 uv; out vec4 o;"
+      " void main(){ float v= any(lessThan(uv,vec2(0.0))) || any(greaterThan(uv,vec2(1.0)))? 0.0 : texture(t,uv).r; o=vec4(vec3(v*a),1.0); }",g_glsl_version,g_glsl_version>=420? "layout(binding=0)" : ""); }
   GLuint a=compile(GL_VERTEX_SHADER,vs,NULL,0), b=compile(GL_FRAGMENT_SHADER,fs,NULL,0), pr= a&&b? link2(a,b,0) : 0;
   if(pr){ GLint la=glGetUniformLocation(pr,"a"), ls=glGetUniformLocation(pr,"sc");
     double fin=0.12*secs, vstart=0.55*secs; u64 t0=plat_ns(), next=t0;
@@ -3826,7 +3900,8 @@ static void gpu_thread(void* arg){ t_gpu_thread=1;
   { extern void plat_thread_high_priority(void); plat_thread_high_priority(); }
   { int qs=glq_start();   /* 1: GL lives on its own thread (context + fn pointers made there), 0: this thread */
     if(qs<0 || (qs==0 && (!backend_gl_create() || !swr_gl_load(backend_gl_proc)))){ WARN("No OpenGL 4.3: running without a graphics card\n"); g_gl=0; g_gl_ready=1; return; } }
-  { extern int g_glsl_version; GLint mj=4, mn=3; glGetIntegerv(GL_MAJOR_VERSION,&mj); glGetIntegerv(GL_MINOR_VERSION,&mn); g_glsl_version= (mj>4||(mj==4&&mn>=4))? 440 : 430;
+  { extern int g_glsl_version; GLint mj=4, mn=3; glGetIntegerv(GL_MAJOR_VERSION,&mj); glGetIntegerv(GL_MINOR_VERSION,&mn);
+    g_glsl_version= (mj>4||(mj==4&&mn>=4))? 440 : (mj==4&&mn==3)? 430 : 410;   /* macOS stops at OpenGL 4.1 / GLSL 4.10 */
   }
   LOG("OpenGL: %s / %s / %s\n",(const char*)glGetString(GL_VENDOR),(const char*)glGetString(GL_RENDERER),(const char*)glGetString(GL_VERSION));
   { /* compile on the driver's threads so we don't freeze */
@@ -3858,6 +3933,7 @@ static void gpu_thread(void* arg){ t_gpu_thread=1;
   if(g_verbose>=2){ typedef void (APIENTRY*DBGCB)(GLDEBUGPROC,const void*); DBGCB f=(DBGCB)backend_gl_proc("glDebugMessageCallback"); if(f){ glEnable(GL_DEBUG_OUTPUT); f(gl_dbg,NULL); } }
   glGenFramebuffers(1,&g_fbo); glGenFramebuffers(1,&g_rfbo); glGenFramebuffers(1,&g_dfbo); glGenVertexArrays(1,&g_vao); glGenVertexArrays(1,&g_scratch_vao); glGenBuffers(32,g_vbuf); glGenBuffers(1,&g_ibuf);
   for(int s=0;s<5;s++) glGenBuffers(18,g_ubuf[s]);
+  blit_src_init();
   { GLuint a=compile(GL_VERTEX_SHADER,BLIT_VS,NULL,0), b=compile(GL_FRAGMENT_SHADER,BLIT_FS,NULL,0); g_blit_prog=link2(a,b,0); }
   { glEnable(GL_FRAMEBUFFER_SRGB); glDisable(GL_FRAMEBUFFER_SRGB); glEnable(0x8642); }   /* GL_PROGRAM_POINT_SIZE, gl_PointSize comes from the shader */
   { extern float g_opt_resf; g_scale=g_opt_resf; g_draw_scale=g_scale; if(g_scale!=1.0f) LOG("internal resolution x%.2f\n",g_scale); }
@@ -3966,6 +4042,8 @@ static void gpu_thread(void* arg){ t_gpu_thread=1;
         if(!present_addr(w.addr,w.w,w.h)){ extern void vi_convert_cpu(u64 a, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt, u32* out);
           u32* px=malloc((size_t)w.w*w.h*4); vi_convert_cpu(w.addr,w.w,w.h,w.n,(w.fmt>>8)&15,(w.fmt>>12)&15,w.fmt&0xFF,px); present_cpu(px,w.w,w.h); free(px); } g_frame++; g_skip_frame= frame_skip_count() && g_frame%(frame_skip_count()+1); gpu_evict_step(); frame_stats(); trace_frame(); break;
       case WK_DUMP: dump_rts(); g_tr_arm=1; break;
+      case WK_SYNC: __atomic_store_n(&g_shot_done,w.n,__ATOMIC_SEQ_CST); break;
+      case WK_RESET: do_gpu_reset(); __atomic_store_n(&g_shot_done,w.n,__ATOMIC_SEQ_CST); break;
       case WK_SHOT: do_screenshot(w.path[0]? w.path : NULL); __atomic_store_n(&g_shot_done,w.n,__ATOMIC_SEQ_CST); break;
     }
     g_gpu_busy+=plat_ns()-t_busy0;

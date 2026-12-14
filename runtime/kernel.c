@@ -6,6 +6,11 @@
 #include "rt.h"
 
 PMutex g_klock;
+#if defined(_WIN32)
+#define THR_JMP(b) __builtin_longjmp(b,1)
+#else
+#define THR_JMP(b) siglongjmp(b,1)
+#endif
 u64 g_title_id = 0x0100000000001000ull;
 u64 g_sysres_size;
 int g_exiting;
@@ -73,9 +78,12 @@ void kobj_signal(KObj* o){ pm_lock(&g_klock); kobj_signal_nl(o); pm_unlock(&g_kl
 
 /* call with the lock held. 1 = woken, 0 = timeout */
 static int sleep_nl(KThread* t, i64 timeout){
-  if(timeout<0){ while(!t->woken) pc_wait(&t->cv,&g_klock,-1); return 1; }
+  extern volatile int g_state_req;
+  if(timeout<0){ while(!t->woken){ pc_wait(&t->cv,&g_klock,-1);
+      if(g_state_req==3 && t->jb_set){ pm_unlock(&g_klock); THR_JMP(&t->jb); } } return 1; }
   u64 end=plat_ns()+(u64)timeout;
-  while(!t->woken){ u64 now=plat_ns(); if(now>=end) return 0; pc_wait(&t->cv,&g_klock,(i64)(end-now)); }
+  while(!t->woken){ u64 now=plat_ns(); if(now>=end) return 0; pc_wait(&t->cv,&g_klock,(i64)(end-now));
+    if(g_state_req==3 && t->jb_set){ pm_unlock(&g_klock); THR_JMP(&t->jb); } }
   return 1; }
 
 /* ============================================================ events */
@@ -116,14 +124,105 @@ KThread* kthread_create(u64 entry, u64 arg, u64 stack_top, int prio, int core){
 
 void swr_fpcr_apply(CPU* c);
 
+static void thread_body(void* p);
+/* ============================================================ savestate parking
+   a guest thread parks at its next SVC (entry: pc stepped back to the SVC itself so resuming re-runs it;
+   exit, for threads woken from a wait: pc already past it). threads blocked in kernel waits keep a stable
+   CPU under g_klock and count as parked for the capture; on restore they are woken and longjmp from the
+   SVC exit check instead. the longjmp lands on thread_body's setjmp with the restored CPU in place */
+volatile int g_state_req;
+static PMutex g_state_m; static PCond g_state_cv; static int g_state_inited, g_parked, g_state_acked, g_state_want;
+static void state_init(void){ if(!g_state_inited){ pm_init(&g_state_m); pc_init(&g_state_cv); g_state_inited=1; } }
+static void state_park_thread(KThread* t, CPU* c, int at_entry){
+  (void)t;
+  state_init();
+  pm_lock(&g_state_m);
+  if(at_entry) c->pc-=4;
+  g_parked++; pc_broadcast(&g_state_cv);
+  while(g_state_req==1 || g_state_req==2) pc_wait(&g_state_cv,&g_state_m,-1);
+  g_parked--;
+  int go= g_state_req==3;
+  pm_unlock(&g_state_m);
+  if(go) THR_JMP(&t->jb);
+  if(at_entry) c->pc+=4;
+}
+static void state_wake_all(void){
+  pm_lock(&g_klock);
+  for(int i=0;i<g_nthreads;i++){ KThread* t=g_threads[i]; if(t && t->state==1){ t->woken=1; t->wait_result=0; pc_signal(&t->cv); } }
+  pm_unlock(&g_klock); }
+int kernel_state_park_all(int timeout_ms){
+  state_init();
+  pm_lock(&g_klock); int want=0; for(int i=0;i<g_nthreads;i++) if(g_threads[i] && g_threads[i]->state==1) want++;
+  pm_unlock(&g_klock);
+  pm_lock(&g_state_m); g_parked=0; g_state_acked=0; g_state_req=1; pm_unlock(&g_state_m);
+  state_wake_all();
+  { u64 end=plat_ns()+(u64)timeout_ms*1000000ull;
+    pm_lock(&g_state_m);
+    for(;;){
+      int blocked=0;
+      pm_lock(&g_klock);
+      for(int i=0;i<g_nthreads;i++){ KThread* t=g_threads[i]; if(t && t->state==1 && t->wait_kind!=0) blocked++; }
+      pm_unlock(&g_klock);
+      if(g_parked+blocked>=want){ g_state_want=want; pm_unlock(&g_state_m); return 0; }
+      if(plat_ns()>=end){ g_state_req=0; pc_broadcast(&g_state_cv); pm_unlock(&g_state_m);
+        WARN("savestate: a guest thread did not reach an SVC in %d ms (still running something long?), state not taken\n",timeout_ms); return -1; }
+      pc_wait(&g_state_cv,&g_state_m,20000000);
+    } }
+}
+void kernel_state_resume_all(void){
+  state_init(); pm_lock(&g_state_m); g_state_req=0; pc_broadcast(&g_state_cv); pm_unlock(&g_state_m); }
+void kernel_state_restore_resume(void){
+  state_init();
+  /* start threads a restore created (they have state 0 until their host thread exists) */
+  pm_lock(&g_klock);
+  for(int i=0;i<g_nthreads;i++){ KThread* t=g_threads[i]; if(t && t->state_new){ t->state_new=0; t->state=1; plat_thread(thread_body,t,(size_t)64<<20); } }
+  pm_unlock(&g_klock);
+  state_wake_all();   /* kernel-wait threads surface through sleep_nl's restore check and longjmp from there */
+  pm_lock(&g_state_m); g_state_req=3; pc_broadcast(&g_state_cv);
+  u64 end=plat_ns()+3000000000ull;
+  while(g_state_acked<g_state_want && plat_ns()<end) pc_wait(&g_state_cv,&g_state_m,50000000);
+  g_state_req=0; g_state_want=0; g_state_acked=0; pc_broadcast(&g_state_cv); pm_unlock(&g_state_m); }
+int kernel_state_collect(KThread** out, int max){
+  pm_lock(&g_klock); int n=0;
+  for(int i=0;i<g_nthreads && n<max;i++) if(g_threads[i] && g_threads[i]->state==1) out[n++]=g_threads[i];
+  pm_unlock(&g_klock); return n; }
+KThread* kernel_state_find(u64 id){
+  pm_lock(&g_klock); KThread* r=NULL;
+  for(int i=0;i<g_nthreads;i++) if(g_threads[i] && g_threads[i]->id==id){ r=g_threads[i]; break; }
+  pm_unlock(&g_klock); return r; }
+KThread* kernel_state_create_saved(u64 id, u64 entry, u64 arg, u64 stack_top, int prio, int core){
+  KThread* t=kthread_create(entry,arg,stack_top,prio,core); t->id=id; t->state_new=1; return t; }
+int kernel_state_snapshot_threads(StateThread* out, int max){
+  pm_lock(&g_klock); int n=0;
+  for(int i=0;i<g_nthreads && n<max;i++){ KThread* t=g_threads[i]; if(!t || t->state==2) continue;
+    StateThread* d=&out[n++]; d->id=t->id; d->entry=t->entry; d->arg=t->arg; d->stack_top=t->stack_top; d->tls=t->tls;
+    d->prio=t->prio; d->core=t->core; d->ideal=t->ideal; d->affinity=t->affinity; d->cpu=t->cpu; }
+  pm_unlock(&g_klock); return n; }
+void kernel_state_restore_threads(const StateThread* in, int n){
+  /* mark every current thread pc=0 first (ones the snapshot does not have exit at the longjmp), then apply */
+  pm_lock(&g_klock);
+  for(int i=0;i<g_nthreads;i++){ KThread* t=g_threads[i]; if(!t || t->state==2) continue; int found=0;
+    for(int k=0;k<n;k++) if(in[k].id==t->id){ found=1; break; }
+    if(!found) t->cpu.pc=0; }
+  pm_unlock(&g_klock);
+  for(int k=0;k<n;k++){ const StateThread* s=&in[k]; KThread* t=kernel_state_find(s->id);
+    if(!t){ t=kernel_state_create_saved(s->id,s->entry,s->arg,s->stack_top,s->prio,s->core); }
+    CPU keep=t->cpu; t->cpu=s->cpu;
+    t->cpu.mem=keep.mem; t->cpu.disp=keep.disp; t->cpu.code_lo=keep.code_lo; t->cpu.code_hi=keep.code_hi; t->cpu.rt=keep.rt; t->cpu.thread=t; t->cpu.depth=0;
+    t->tls=s->tls; t->entry=s->entry; t->arg=s->arg; t->stack_top=s->stack_top; t->prio=s->prio; t->core=s->core; t->ideal=s->ideal; t->affinity=s->affinity; t->state=1; t->wait_kind=0; t->woken=0; } }
+
 static void thread_body(void* p){
   KThread* t=p; kthread_set(t); CPU* c=&t->cpu;
   __atomic_store_n(&t->host,plat_thread_self(),__ATOMIC_RELEASE);
   swr_fpcr_apply(c);
   LOGV("[thread %llu] starts at %llx\n",(unsigned long long)t->id,(unsigned long long)c->pc);
+  t->jb_set=1;
   for(;;){
+    if(plat_guard_set(&t->jb)){ /* savestate restore landed here: ack it and run the restored pc */
+      state_init(); pm_lock(&g_state_m); g_state_acked++; pc_broadcast(&g_state_cv); pm_unlock(&g_state_m); }
     if(UNLIKELY(c->pc==0)){ /* entry function returned */
       extern void svc_exit_thread(KThread* t); svc_exit_thread(t); }
+    if(UNLIKELY(g_state_req==1 || g_state_req==2)){ state_park_thread(t,c,0); continue; }
     GuestFn f=swr_lookup(c,c->pc); f(c,c->pc);
   }
 }
@@ -774,9 +873,11 @@ extern KShmem* kshmem_new(u64 size, const char* name);
 static void swr_svc_(CPU* c, u32 imm);
 
 void swr_svc(CPU* c, u32 imm){
+  if(g_state_req==1 || g_state_req==2){ KThread* t=kthread_cur(); if(t) state_park_thread(t,c,1); }
   u64 a0=c->x[0],a1=c->x[1],a2=c->x[2];
   u64 a3=c->x[3];
   swr_svc_(c,imm);
+  if(g_state_req==1 || g_state_req==2){ KThread* t=kthread_cur(); if(t) state_park_thread(t,c,0); }
   { KThread* t=kthread_cur(); if(t){ u32 k=t->svc_hist_n;
       if(k && t->svc_hist[(k-1)%24].imm==imm && t->svc_hist[(k-1)%24].lr==c->x[30]) t->svc_hist[(k-1)%24].n++;
       else { typeof(&t->svc_hist[0]) h=&t->svc_hist[k%24]; h->imm=imm; h->lr=c->x[30]; h->a[0]=a0; h->a[1]=a1; h->a[2]=a2; h->a[3]=a3; h->n=1; t->svc_hist_n=k+1;

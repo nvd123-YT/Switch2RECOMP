@@ -45,6 +45,7 @@ static int load_one(const SwrModInfo* mi){
     memcpy(dst,f,n);
   } else { WARN("%s: unknown format\n",p); free(f); return -1; }
   free(f);
+  if(getenv("SWR_VMTRACE")){ u64 h=1469598103934665603ull; u8* t=GP(mi->base+mi->text_off); for(u32 k=0;k<mi->text_size;k++){ h^=t[k]; h*=1099511628211ull; } fprintf(stderr,"vm: loaded %s text checksum %016llx\n",mi->name,(unsigned long long)h); }
   /* .text RX, .rodata R, .data/.bss RW */
   u64 t0=mi->base+mi->text_off, r0=mi->base+mi->ro_off, d0=mi->base+mi->data_off;
   mem_set_state(t0,((mi->text_size+0xFFF)&~0xFFFu),MS_CODE,PERM_RX);
@@ -56,4 +57,6 @@ static int load_one(const SwrModInfo* mi){
 int loader_load(void){
   /* is_nro 2: a RomFS .nro the game maps itself through ldr:ro later (svc_core.c ro_map) */
   for(u32 i=0;i<g_mod->nmods;i++) if(g_mod->mods[i].is_nro!=2 && load_one(&g_mod->mods[i])) return -1;
+  if(getenv("SWR_WATCHTEXT")){ const char* e=getenv("SWR_WATCHTEXT"); u64 a=strtoull(e,(char**)&e,0); u64 s=16*1024; if(*e=='+') s=strtoull(e+1,NULL,0);
+    plat_vm_readonly(GP(a),s); WARN("watchtext: guest %llx+%llx now read-only, the next write crashes with a trace\n",(unsigned long long)a,(unsigned long long)s); }
   return 0; }

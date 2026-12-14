@@ -2,6 +2,10 @@
    Licensed under the GNU Affero General Public License v3.0, see LICENSE.txt and NOTICE.txt.
    Forks and derived works have to keep the credit to SwitchRecomp by MZ Labs and the startup screen. */
 #define _GNU_SOURCE
+#if defined(__APPLE__) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700   /* darwin's ucontext.h refuses to be included without it */
+#define _DARWIN_C_SOURCE 1  /* ...and _XOPEN_SOURCE alone hides dladdr & co, _DARWIN_C_SOURCE brings them back */
+#endif
 
 /* platform glue: threads, timers, VM, files. win32 + posix */
 #include "rt.h"
@@ -447,6 +451,7 @@ int plat_text_input(const u16* def, u16* out, int max){
 #include <signal.h>
 #include <sched.h>
 #include <errno.h>
+#include <ucontext.h>
 
 void pm_init(PMutex* m){ pthread_mutex_init(&m->l,NULL); }
 
@@ -454,7 +459,11 @@ void pm_lock(PMutex* m){ pthread_mutex_lock(&m->l); }
 
 void pm_unlock(PMutex* m){ pthread_mutex_unlock(&m->l); }
 
-void pc_init(PCond* c){ pthread_condattr_t a; pthread_condattr_init(&a); pthread_condattr_setclock(&a,CLOCK_MONOTONIC); pthread_cond_init(&c->c,&a); }
+void pc_init(PCond* c){ pthread_condattr_t a; pthread_condattr_init(&a);
+#if !defined(__APPLE__)
+  pthread_condattr_setclock(&a,CLOCK_MONOTONIC);   /* darwin has no condattr clock: the waits below use realtime there */
+#endif
+  pthread_cond_init(&c->c,&a); }
 
 void pc_signal(PCond* c){ pthread_cond_signal(&c->c); }
 
@@ -462,7 +471,11 @@ void pc_broadcast(PCond* c){ pthread_cond_broadcast(&c->c); }
 
 int pc_wait(PCond* c, PMutex* m, i64 ns){
   if(ns<0){ pthread_cond_wait(&c->c,&m->l); return 0; }
+#if defined(__APPLE__)
+  struct timespec ts; clock_gettime(CLOCK_REALTIME,&ts); u64 t=(u64)ts.tv_sec*1000000000ull+ts.tv_nsec+(u64)ns;
+#else
   struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); u64 t=(u64)ts.tv_sec*1000000000ull+ts.tv_nsec+(u64)ns;
+#endif
   ts.tv_sec=t/1000000000ull; ts.tv_nsec=t%1000000000ull;
   return pthread_cond_timedwait(&c->c,&m->l,&ts)==ETIMEDOUT; }
 
@@ -498,15 +511,55 @@ int g_ww_ok;
 
 int plat_ww_collect(u8* base, u64 size, void (*cb)(u64)){ (void)base; (void)size; (void)cb; return -1; }
 
-u8* plat_vm_reserve(u64 size){ void* p=mmap(NULL,size,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0); return p==MAP_FAILED? NULL : (u8*)p; }
+static size_t host_ps(void);
+static u8* g_vm_base; static u64 g_vm_size; static u16* g_vm_ref;
+u8* plat_vm_reserve(u64 size){
+#if defined(__APPLE__)
+  /* a PROT_NONE reservation with mprotect'd subranges faults with SIGBUS on darwin when a page far into the range is
+     touched first (proven in isolation: sequential touches work, sparse ones die ~5 MB in, however the subrange is
+     made). an RW reservation faults pages in anywhere, so macOS reserves RW and commit/decommit below only track
+     refcounts and zeroing; wild guest accesses then read zeros instead of crashing, the one loss vs the other hosts */
+  void* p=mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
+#else
+  void* p=mmap(NULL,size,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
+#endif
+  if(p==MAP_FAILED) return NULL;
+  g_vm_base=p; g_vm_size=size; g_vm_ref=calloc((size_t)(size/host_ps())+1,sizeof(u16)); return (u8*)p; }
 
-void plat_vm_readonly(u8* p, u64 size){ mprotect(p,size,PROT_READ); }
-int plat_vm_commit(u8* p, u64 size){ return mprotect(p,size,PROT_READ|PROT_WRITE); }
+/* guest pages are 4K but the host's can be 16K (apple silicon): mprotect/madvise refuse unaligned addresses there,
+   so ranges round out to the host page, and a per-host-page refcount keeps a decommit from pulling a neighbour's
+   pages out from under it (a decommitted shared page reads back as a SIGBUS in the middle of a memcpy) */
+static size_t host_ps(void){ static size_t p; if(!p){ long v=sysconf(_SC_PAGESIZE); p=v>0? (size_t)v : 4096; } return p; }
+static void host_range(void* ptr, u64 size, uintptr_t* a, size_t* n){ size_t ps=host_ps(); uintptr_t s=(uintptr_t)ptr, e=s+(uintptr_t)size;
+  *a=s&~(uintptr_t)(ps-1); *n=(size_t)(((e+ps-1)&~(uintptr_t)(ps-1))-*a); }
+static PMutex g_vmlk; static int g_vmlk_ok;
+static void vm_lock(void){ if(!g_vmlk_ok){ pm_init(&g_vmlk); g_vmlk_ok=1; } pm_lock(&g_vmlk); }
+static size_t vm_pages(void* p, u64 size, size_t* i0){ /* first host page index for [p,p+size), or (size_t)-1 outside the reservation */
+  if(!g_vm_ref || (u8*)p<g_vm_base || (u8*)p>=g_vm_base+g_vm_size) return (size_t)-1;
+  size_t ps=host_ps(); *i0=((uintptr_t)p-(uintptr_t)g_vm_base)/ps;
+  uintptr_t e=(uintptr_t)g_vm_base+g_vm_size, end=(uintptr_t)p+size; if(end>e) end=e;
+  return (size_t)((end-(uintptr_t)g_vm_base+ps-1)/ps)-*i0; }
+
+void plat_vm_readonly(u8* p, u64 size){ uintptr_t a; size_t n; host_range(p,size,&a,&n); mprotect((void*)a,n,PROT_READ); }
+int plat_vm_commit(u8* p, u64 size){ uintptr_t a; size_t n; host_range(p,size,&a,&n);
+  vm_lock();
+  size_t i0; size_t npg=vm_pages(p,size,&i0);
+  if(npg!=(size_t)-1) for(size_t i=i0;i<i0+npg;i++) if(g_vm_ref[i]<0xFFFF) g_vm_ref[i]++;
+#if defined(__APPLE__)
+  if(getenv("SWR_VMTRACE")) fprintf(stderr,"vm: commit guest %llx+%llx (mac)\n",(unsigned long long)(a-(uintptr_t)g_vm_base),(unsigned long long)n);
+  pm_unlock(&g_vmlk); return 0;   /* the reservation is already RW: committing is just the refcount (see plat_vm_reserve) */
+#endif
+  int r=mprotect((void*)a,n,PROT_READ|PROT_WRITE);
+  if(getenv("SWR_VMTRACE")) fprintf(stderr,"vm: commit guest %llx+%llx r=%d errno=%d\n",(unsigned long long)(a-(uintptr_t)g_vm_base),(unsigned long long)n,r,errno);
+  pm_unlock(&g_vmlk); return r; }
 /* renderer=vulkan (the NVN layer): the game's addresses become the host's. Linux keeps the exe and libraries far above
    128 GB, so the range is normally free; MAP_FIXED_NOREPLACE never takes over a mapping that is there */
 int plat_identity_early(void){
   extern int g_identity_mem; const char* gb=getenv("SWR_GPU"); const char* id=getenv("SWR_IDMEM");
   if(id? !atoi(id) : !(gb && !strcmp(gb,"nvn"))) return 0;
+#if defined(__APPLE__)
+  WARN("memory: renderer=vulkan's identity mapping is not supported on macOS yet, using the normal memory layout\n"); return 0;
+#else
   void* a=mmap((void*)AS_BASE,AS_SIZE-AS_BASE,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|MAP_FIXED_NOREPLACE,-1,0);
   if(a!=(void*)AS_BASE){ if(a!=MAP_FAILED) munmap(a,AS_SIZE-AS_BASE); fatal("Could not reserve the game's addresses (%llx-%llx) for renderer=vulkan.",(unsigned long long)AS_BASE,(unsigned long long)AS_SIZE); }
   /* page 0 zeroed, as in the normal mode: games read NULL+offset and expect 0. Linux only allows it when
@@ -514,9 +567,30 @@ int plat_identity_early(void){
   { void* z=mmap((void*)0,0x10000,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
     if(z!=(void*)0){ if(z!=MAP_FAILED) munmap(z,0x10000); WARN("memory: page 0 can't be mapped (vm.mmap_min_addr is not 0): a game that reads through a NULL pointer will crash; run  sudo sysctl vm.mmap_min_addr=0  to allow it\n"); }
     else LOG("memory: page 0 mapped (NULL reads give 0)\n"); }
-  g_identity_mem=1; return 1; }
+  g_identity_mem=1; return 1;
+#endif
+}
 
-void plat_vm_decommit(u8* p, u64 size){ madvise(p,size,MADV_DONTNEED); mprotect(p,size,PROT_NONE); }
+void plat_vm_decommit(u8* p, u64 size){ uintptr_t a; size_t n; host_range(p,size,&a,&n);
+  vm_lock();
+  size_t i0; size_t npg=vm_pages(p,size,&i0);
+  if(npg==(size_t)-1){ if(getenv("SWR_VMTRACE")) fprintf(stderr,"vm: decommit FALLBACK guest %llx+%llx\n",(unsigned long long)(a-(uintptr_t)g_vm_base),(unsigned long long)n);
+    madvise((void*)a,n,MADV_DONTNEED); mprotect((void*)a,n,PROT_NONE); pm_unlock(&g_vmlk); return; }
+  size_t ps=host_ps(); size_t run0=(size_t)-1;
+  for(size_t i=i0;i<=i0+npg;i++){ int done= i<i0+npg && g_vm_ref[i]>0;
+    if(i<i0+npg && g_vm_ref[i]>0) g_vm_ref[i]--;
+    int zero= i<i0+npg && g_vm_ref[i]==0;
+    if(zero && run0==(size_t)-1) run0=i;
+    if(!zero && run0!=(size_t)-1){ u8* rp=g_vm_base+run0*ps; size_t rn=(i-run0)*ps;
+      if(getenv("SWR_VMTRACE")) fprintf(stderr,"vm: decommit guest %llx+%llx (host %llx)\n",(unsigned long long)run0*ps,(unsigned long long)rn,(unsigned long long)(rp-g_vm_base));
+#if defined(__APPLE__)
+      memset(rp,0,rn);   /* madvise(MADV_DONTNEED) does not zero on darwin, and pages stay RW (see plat_vm_reserve) */
+#else
+      madvise(rp,rn,MADV_DONTNEED); mprotect(rp,rn,PROT_NONE);
+#endif
+      run0=(size_t)-1; }
+    (void)done; }
+  pm_unlock(&g_vmlk); }
 
 void* plat_dl_open(const char* path){ return dlopen(path,RTLD_NOW|RTLD_LOCAL); }
 
@@ -557,6 +631,23 @@ void* plat_guard_get(void){ return plat_guard_rec; }
 
 volatile int g_driver_recovered;   /* times we jumped out of a driver crash */
 
+static void* uc_pc(void* uc_){   /* the interrupted pc: darwin keeps it in __ss behind a pointer, linux in gregs */
+#if defined(__APPLE__)
+  ucontext_t* uc=(ucontext_t*)uc_;
+#if defined(__aarch64__)
+  return (void*)uc->uc_mcontext->__ss.__pc;
+#else
+  return (void*)uc->uc_mcontext->__ss.__rip;
+#endif
+#elif defined(__x86_64__)
+  return (void*)((ucontext_t*)uc_)->uc_mcontext.gregs[REG_RIP];
+#elif defined(__aarch64__)
+  return (void*)((ucontext_t*)uc_)->uc_mcontext.pc;
+#else
+  (void)uc_; return NULL;
+#endif
+}
+
 static void sighandler(int sig, siginfo_t* si, void* uc_){
   plat_jmpbuf* b=(plat_jmpbuf*)plat_guard_get();
   if(b){
@@ -565,16 +656,7 @@ static void sighandler(int sig, siginfo_t* si, void* uc_){
     logf_(0,"  (signal %d inside the video driver, recovered: only that effect is missing)\n",sig);
     siglongjmp(*b,1); }
   extern void crash_report(void* host_pc, void* fault_addr, int sig);
-  void* pc=NULL;
-#if defined(__x86_64__)
-  #include <ucontext.h>
-  ucontext_t* uc=(ucontext_t*)uc_; pc=(void*)uc->uc_mcontext.gregs[REG_RIP];
-#elif defined(__aarch64__)
-  #include <ucontext.h>
-  ucontext_t* uc=(ucontext_t*)uc_; pc=(void*)uc->uc_mcontext.pc;
-#else
-  (void)uc_;
-#endif
+  void* pc=uc_pc(uc_);
   { /* host frames to stderr (SWR_HOST_BT=1): for crashes outside the game's code */
     if(getenv("SWR_HOST_BT")){ extern int backtrace(void**,int); extern void backtrace_symbols_fd(void*const*,int,int);
       void* bt[40]; int n=backtrace(bt,40); fprintf(stderr,"host pc %p\n",pc); backtrace_symbols_fd(bt,n,2); } }
@@ -613,13 +695,7 @@ void plat_prof_start(int boot){ (void)boot; }
 typedef struct { pthread_t t; } HostThread;
 static volatile u64 g_samp_pc; static sem_t g_samp_sem; static int g_samp_init; static pthread_mutex_t g_samp_lk=PTHREAD_MUTEX_INITIALIZER;
 static void samp_handler(int s, siginfo_t* si, void* uc){ (void)s; (void)si;
-#if defined(__x86_64__)
-  g_samp_pc=(u64)((ucontext_t*)uc)->uc_mcontext.gregs[REG_RIP];
-#elif defined(__aarch64__)
-  g_samp_pc=(u64)((ucontext_t*)uc)->uc_mcontext.pc;
-#else
-  (void)uc; g_samp_pc=0;
-#endif
+  g_samp_pc=(u64)uc_pc(uc);
   sem_post(&g_samp_sem); }
 void* plat_thread_self(void){ HostThread* h=malloc(sizeof *h); if(h) h->t=pthread_self(); return h; }
 
@@ -629,8 +705,15 @@ int plat_thread_pc(void* hv, u64* pc){ HostThread* h=hv; if(!h) return 0;
   pthread_mutex_lock(&g_samp_lk);
   if(!g_samp_init){ sem_init(&g_samp_sem,0,0); struct sigaction sa; memset(&sa,0,sizeof sa); sa.sa_sigaction=samp_handler; sa.sa_flags=SA_SIGINFO|SA_RESTART; sigaction(SIGPROF,&sa,NULL); g_samp_init=1; }
   g_samp_pc=0; int ok=0;
-  if(!pthread_kill(h->t,SIGPROF)){ struct timespec ts; clock_gettime(CLOCK_REALTIME,&ts); ts.tv_nsec+=50000000; if(ts.tv_nsec>=1000000000){ ts.tv_sec++; ts.tv_nsec-=1000000000; }
-    if(!sem_timedwait(&g_samp_sem,&ts)){ *pc=g_samp_pc; ok= g_samp_pc!=0; } }
+  if(!pthread_kill(h->t,SIGPROF)){
+#if defined(__APPLE__)
+    for(int i=0;i<50 && !g_samp_pc;i++){ if(!sem_trywait(&g_samp_sem)) break; plat_sleep_ns(1000000); }   /* no sem_timedwait on darwin */
+    if(g_samp_pc){ *pc=g_samp_pc; ok=1; }
+#else
+    struct timespec ts; clock_gettime(CLOCK_REALTIME,&ts); ts.tv_nsec+=50000000; if(ts.tv_nsec>=1000000000){ ts.tv_sec++; ts.tv_nsec-=1000000000; }
+    if(!sem_timedwait(&g_samp_sem,&ts)){ *pc=g_samp_pc; ok= g_samp_pc!=0; }
+#endif
+  }
   pthread_mutex_unlock(&g_samp_lk); return ok; }
 
 int plat_addr_module(u64 a, char* name, int n, u64* off){ Dl_info di; if(!dladdr((void*)(uintptr_t)a,&di) || !di.dli_fname) return 0;

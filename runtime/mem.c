@@ -48,6 +48,11 @@ static void merge(void){
     if(a->addr+a->size==b->addr && a->state==b->state && a->perm==b->perm && a->attr==b->attr && a->ipc==b->ipc && a->dev==b->dev){ a->size+=b->size; del_at(i+1); }
     else i++; } }
 
+void mem_blocks_each(void (*cb)(u64 addr, u64 size, u32 state, u32 perm, void* arg), void* arg){
+  pm_lock(&g_memlock);
+  for(int i=0;i<nblk;i++){ MemBlock* b=&blk[i]; if(b->state==MS_FREE || b->state==MS_INACCESSIBLE) continue; cb(b->addr,b->size,b->state,b->perm,arg); }
+  pm_unlock(&g_memlock); }
+
 int mem_is_free(u64 a, u64 s){
   if(a<AS_BASE || a+s>AS_SIZE || a+s<a) return 0;
   /* blocks are sorted and don't overlap: find the first one ending after a, only that one can overlap */
