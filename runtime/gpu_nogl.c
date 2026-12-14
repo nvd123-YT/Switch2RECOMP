@@ -53,6 +53,7 @@ volatile i32 g_vi_crop[4];
 volatile u32 g_vi_transform;
 int g_texoff_emul;
 int g_opt_frame_skip;   /* fps_target, only used by the GL renderer */
+int g_opt_aspect;       /* aspect= ini option, only used by the GL renderer (headless builds still parse it) */
 
 void gpu_crash_note(void){}
 int g_opt_show_rt;   /* show_rt: no render targets to show without a renderer */
