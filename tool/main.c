@@ -17,10 +17,14 @@
 #define CODE_SUFFIX "_code.dll"
 #define RUNTIME_FILE "bin\\runtime_win64_win32.exe"
 #else
-#include "posix_compat.h"   /* linux: the same calls on posix */
+#include "posix_compat.h"   /* linux and macos: the same calls on posix */
 #define EXE_SUFFIX ""
 #define CODE_SUFFIX "_code.so"
+#if defined(__APPLE__)
+#define RUNTIME_FILE "bin/runtime_macos_sdl2"
+#else
 #define RUNTIME_FILE "bin/runtime_linux_x11"
+#endif
 #endif
 #include <math.h>
 #include <stdio.h>
