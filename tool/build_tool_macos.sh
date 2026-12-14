@@ -4,9 +4,10 @@
 # through the rpath), the system's is used when that folder is missing
 cd "$(dirname "$0")"
 PREFIX=""
-if command -v brew >/dev/null 2>&1; then PREFIX=$(brew --prefix); fi
-if [ -z "$PREFIX" ] && [ -n "$SDL2_PREFIX" ]; then PREFIX=$SDL2_PREFIX; fi
-if [ -z "$PREFIX" ]; then PREFIX=/opt/homebrew; [ -d "$PREFIX/include" ] || PREFIX=/usr/local; fi
+for c in "$SDL2_PREFIX" "$(brew --prefix 2>/dev/null)" /opt/homebrew /usr/local "$HOME/Tools/SDL2-install"; do
+  if [ -n "$c" ] && [ -f "$c/include/SDL2/SDL_ttf.h" ] && [ -f "$c/include/SDL2/SDL_image.h" ]; then PREFIX=$c; break; fi
+done
+if [ -z "$PREFIX" ]; then echo "SDL2_ttf/SDL2_image not found: brew install sdl2 sdl2_ttf sdl2_image, or set SDL2_PREFIX"; exit 1; fi
 CFLAGS="-I$PREFIX/include/SDL2 -I$PREFIX/include"
 LIBS="-L$PREFIX/lib -lSDL2_ttf -lSDL2_image -lSDL2"
 if command -v pkg-config >/dev/null 2>&1; then
