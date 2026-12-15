@@ -49,3 +49,8 @@ void frontend_frame(void){
 #if defined(_WIN32)
 void win_fatal_box(const char* msg){ MessageBoxA(NULL,msg,"SwitchRecomp",MB_OK|MB_ICONERROR); }
 #endif
+
+/* pause menu hooks: nothing to pause with in headless runs */
+int backend_last_key(void){ return 0; }
+const char* backend_key_name(int code){ (void)code; return ""; }
+void backend_toggle_fullscreen(void){ }
