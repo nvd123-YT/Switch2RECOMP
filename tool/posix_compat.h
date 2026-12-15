@@ -153,21 +153,28 @@ static void px_open(const char *what, const char *dir)
    osascript chooser can open behind the app, so without a native panel the Recompile tile
    and every other picker silently look dead */
 #if defined(__APPLE__)
-int px_open_panel(char *out, size_t n, const char *title, int folder);
+int px_open_panel_in(char *out, size_t n, const char *title, int folder, const char *dir);
 #endif
 
 /* zenity, else kdialog (macOS: NSOpenPanel). 0 if neither is there or the user cancelled */
-static int px_dialog(char *out, size_t n, const char *title, int folder, const char *filter_zenity, const char *filter_kde)
+static int px_dialog_in(char *out, size_t n, const char *title, int folder, const char *filter_zenity, const char *filter_kde, const char *initdir)
 {
 #if defined(__APPLE__)
-    return px_open_panel(out, n, title, folder);
+    return px_open_panel_in(out, n, title, folder, initdir);
 #else
-    char cmd[2048], t[600];
+    char cmd[2048], t[600], idir[1200] = "";
     px_quote(t, sizeof t, title);
+    if (initdir && initdir[0]) {
+        char q[1100];
+        px_quote(q, sizeof q, initdir);
+        snprintf(idir, sizeof idir, " --filename=%s", q + 1);   /* strip the surrounding quotes px_quote added? keep simple below */
+        idir[0] = 0;
+        snprintf(idir, sizeof idir, " --filename=%s", q);
+    }
     if (!system("command -v zenity >/dev/null 2>&1"))
-        snprintf(cmd, sizeof cmd, "zenity --file-selection %s --title=%s %s 2>/dev/null", folder ? "--directory" : "", t, folder ? "" : filter_zenity);
+        snprintf(cmd, sizeof cmd, "zenity --file-selection %s --title=%s %s%s 2>/dev/null", folder ? "--directory" : "", t, folder ? "" : filter_zenity, idir);
     else if (!system("command -v kdialog >/dev/null 2>&1"))
-        snprintf(cmd, sizeof cmd, "kdialog --title %s %s . %s 2>/dev/null", t, folder ? "--getexistingdirectory" : "--getopenfilename", folder ? "" : filter_kde);
+        snprintf(cmd, sizeof cmd, "kdialog --title %s %s %s/%s 2>/dev/null", t, folder ? "--getexistingdirectory" : "--getopenfilename", initdir && initdir[0] ? initdir : ".", folder ? "" : filter_kde);
     else {
         fprintf(stderr, "SwitchRecomp: install zenity or kdialog to pick files and folders\n");
         return -1;
@@ -180,6 +187,11 @@ static int px_dialog(char *out, size_t n, const char *title, int folder, const c
     out[strcspn(out, "\r\n")] = 0;
     return out[0] != 0;
 #endif
+}
+
+static int px_dialog(char *out, size_t n, const char *title, int folder, const char *filter_zenity, const char *filter_kde)
+{
+    return px_dialog_in(out, n, title, folder, filter_zenity, filter_kde, NULL);
 }
 
 /* the recompiler runs as a child with its output on a pipe, in its own process group so cancel stops the compilers

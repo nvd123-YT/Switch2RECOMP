@@ -6,9 +6,10 @@
 #include <stddef.h>
 #include <string.h>
 
-int px_open_panel(char *out, size_t n, const char *title, int folder)
+int px_open_panel_in(char *out, size_t n, const char *title, int folder, const char *dir)
 {
     NSOpenPanel *panel = [NSOpenPanel openPanel];
+    if (dir && dir[0]) [panel setDirectoryURL: [NSURL fileURLWithPath: [NSString stringWithUTF8String:dir]]];
     [panel setTitle: title ? [NSString stringWithUTF8String:title] : @"Pick"];
     [panel setCanChooseFiles: !folder];
     [panel setCanChooseDirectories: folder ? YES : NO];
@@ -21,4 +22,9 @@ int px_open_panel(char *out, size_t n, const char *title, int folder)
     if (!p) return 0;
     snprintf(out, n, "%s", p);
     return out[0] != 0;
+}
+
+int px_open_panel(char *out, size_t n, const char *title, int folder)
+{
+    return px_open_panel_in(out, n, title, folder, NULL);
 }
