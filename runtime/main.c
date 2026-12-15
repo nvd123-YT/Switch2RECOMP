@@ -899,7 +899,8 @@ int audren_update(SvcObj* o, IpcCtx* c){
     /* AUX needs a guest turn to read the send ring and fill the return ring. a ring holds a few quanta, so a late IPC
        renders up to a lap minus one and the game catches up on its next turn. one quantum per IPC played SMO's
        title voice at half speed and an octave down on a 2 core PC. past 250ms of debt start over from now */
-    if(guest_dsp && due>50){ o->u[6]=now; due=1; }
+    if(due>50){ o->u[6]=now; due=1; }   /* any longer debt is stale (pause/suspend): skip it instead of
+                                           rendering seconds of audio burst-paced, which crawls the game */
     { unsigned most= !guest_dsp? 200 : aux_lap>5? 4 : aux_lap>1? aux_lap-1 : 1; blocks=(unsigned)(due>most?most:due); }
     block_end=o->u[6]+5000000ull;
   } else o->u[6]=0;

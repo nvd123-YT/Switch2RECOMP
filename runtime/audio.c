@@ -150,12 +150,14 @@ void swr_audio_submit_at(const float* samples,unsigned frames,u64 sample_end){
   if(!host_ready) return;
   if(!__atomic_load_n(&worker_running,__ATOMIC_ACQUIRE)){ host_write(samples,frames); return; }
   unsigned done=0;
-  while(done<frames && !audio_stopping()){
-    pm_lock(&queue_lock);
-    if(audio_stopping()){ pm_unlock(&queue_lock); break; }
-    unsigned accepted=swr_aq_push(&output_queue,samples+done*2,frames-done); pm_unlock(&queue_lock);
-    done+=accepted; if(done<frames) plat_sleep_ns(1000000);
-  }
+  { u64 give_up=plat_ns()+30000000ull;   /* bounded: after ~30 ms drop the rest instead of stalling the guest audio thread */
+    while(done<frames && !audio_stopping()){
+      pm_lock(&queue_lock);
+      if(audio_stopping()){ pm_unlock(&queue_lock); break; }
+      unsigned accepted=swr_aq_push(&output_queue,samples+done*2,frames-done); pm_unlock(&queue_lock);
+      done+=accepted;
+      if(done<frames){ if(plat_ns()>give_up) break; plat_sleep_ns(1000000); }
+    } }
 }
 #define NV 4096
 #define NM 64
