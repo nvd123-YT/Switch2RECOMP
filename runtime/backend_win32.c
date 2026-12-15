@@ -34,7 +34,7 @@ extern int g_opt_fps;
 static int g_ls_mode=0; static char g_ls_path[1024];
 
 static int g_arrows_stick;
-static int g_pause_vk=VK_ESCAPE; static int g_last_key;
+static int g_pause_vk=VK_ESCAPE; static int g_last_key, g_last_key_seq;
 static struct { int vk, bit; } g_remap[16]; static int g_nremap;
 static struct { int vk, bit; } g_bind[24]; static int g_nbind; static u64 g_bind_mask; /* vk=-1: None:<bit> */
 static int vk_by_name(const char* n);
@@ -320,6 +320,8 @@ static u64 keymap(WPARAM k){
   return d; }
 
 int backend_last_key(void){ return g_last_key; }
+int backend_key_seq(void){ return g_last_key_seq; }
+int backend_mouse_click(int* x, int* y){ if(x)*x=0; if(y)*y=0; return 0; }
 void backend_toggle_fullscreen(void){ set_fullscreen(!g_fullscreen); }
 const char* backend_key_name(int vk){
   static const struct { int vk; const char* n; } t[]={
@@ -348,7 +350,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l){
     /* a held key auto repeats (bit 30), the one shot actions below only fire on the first press or holding F7
        would start and stop the recording every frame */
     if((l&(1<<30)) && (w==VK_ESCAPE||w==VK_F1||w==VK_F3||w==VK_F4||w==VK_F5||w==VK_F7||w==VK_F8||w==VK_F11)) return 0;
-    if(!((l&(1<<30)))) g_last_key=(int)w;
+    if(!((l&(1<<30)))){ g_last_key=(int)w; g_last_key_seq++; }
     if(w==(WPARAM)g_pause_vk){ extern volatile int g_pause_req; g_pause_req=1; return 0; }
     if(w==VK_ESCAPE){ g_quit=1; return 0; }
     if(w==VK_F11){ set_fullscreen(!g_fullscreen); return 0; }

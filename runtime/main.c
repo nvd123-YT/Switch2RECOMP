@@ -408,26 +408,36 @@ static void pause_write_binds(void){
 
 static void pause_menu(void){
   extern void state_trigger(int);
-  if(kernel_state_park_all(3000)){ LOG("pause: a thread did not reach an SVC, menu skipped\n"); return; }
+  /* park for a consistent backdrop, but don't freeze for 3 s (or skip the menu) when a guest thread
+     is in a long compute stretch: settings apply live either way, and save/load park on their own */
+  int parked = kernel_state_park_all(250)==0;
+  if(!parked) LOG("pause: threads busy, opening menu with the game running\n");
   LOG("pause: menu open\n");
   if(!g_pause_fb) g_pause_fb=malloc(1280*720*4);
   pause_load_binds();
   int arrows_stick=atoi(ini_get("arrows_stick","0"));
   int page=0, sel=0, cap_bit=-1, closed_running=0;
   u64 prev_btn=g_pad.buttons; int prev_lk=backend_last_key();   /* sync edges so a held key doesn't instantly confirm */
+  int prev_seq=backend_key_seq(), prev_mseq=backend_mouse_click(NULL,NULL);
   int dumped=0;
   u64 menu_t0=guest_ns();   /* SWR_PAUSE_TEST_CLOSE=1: auto-close after ~2.5 s (headless pause-menu test) */
+  const char* close_reason="resume";
+  int dirty=1, prev_sel=-1, prev_page=-1, prev_cap=-2; u64 last_present=0;   /* present only on change: a present every 8 ms floods the GPU queue and delays input feedback */
   static const int fps_vals[]={1,0,30};
   static const char* const fps_names[]={"60","Unlimited","30 shown"};
   static const float res_vals[]={0.5f,0.75f,1,1.5f,2,3,4,6,8};
   static const char* const aspect_names[]={"keep","fill","stretch"};
   for(;;){
+    int nitems = page? 13 : 10;
+    if(sel!=prev_sel || page!=prev_page || cap_bit!=prev_cap) dirty=1;
+    if(dirty || guest_ns()>last_present+250000000ull){
+    prev_sel=sel; prev_page=page; prev_cap=cap_bit;
     /* ---- compose ---- */
     for(int i=0;i<1280*720;i++) g_pause_fb[i]=PCOL(22,26,34);
     ptxt(90,54,"Paused",PCOL(235,235,235),3);
     ptxt(90,96,page? "Controls - select a button, then press a key (Esc cancel, Backspace clear)"
                    : "Arrows/WASD or stick move, Enter/Space confirms, Esc closes",PCOL(150,160,170),2);
-    int nitems = page? 13 : 10;
+    nitems = page? 13 : 10;
     const int ry0=150, rh=36;
     if(sel>=nitems) sel=nitems-1;
     for(int i=0;i<nitems;i++){
@@ -464,13 +474,15 @@ static void pause_menu(void){
     if(!dumped && getenv("SWR_PAUSE_TEST")){ dumped=1;   /* debug snapshot of the overlay itself */
       FILE* f=fopen("/tmp/pause-menu.ppm","wb");
       if(f){ fprintf(f,"P6\n1280 720\n255\n"); for(int i=0;i<1280*720;i++){ unsigned char rgb[3]={(unsigned char)(g_pause_fb[i]&0xFF),(unsigned char)((g_pause_fb[i]>>8)&0xFF),(unsigned char)((g_pause_fb[i]>>16)&0xFF)}; fwrite(rgb,1,3,f); } fclose(f); LOG("pause: wrote /tmp/pause-menu.ppm\n"); } }
+    last_present=guest_ns(); dirty=0;
+    }
 
     /* ---- input ---- */
     video_poll(); hid_update();   /* pump events + pad state like the frontend loop does: without this the
                                      menu never sees a key and sits parked forever (the whole game frozen) */
-    if(g_quit) break;             /* window closed while in the menu: resume threads, main loop exits */
+    if(g_quit){ close_reason="window closed"; break; }   /* window closed while in the menu: resume threads, main loop exits */
     u64 btn=g_pad.buttons;
-    int du=((btn>>13)&1)||g_pad.ly<-16000, dd=((btn>>15)&1)||g_pad.ly>16000;
+    int du=((btn>>13)&1)||g_pad.ly>16000, dd=((btn>>15)&1)||g_pad.ly<-16000;   /* HID ly is +up: arrows/WASD set dpad+stick together */
     int dl=((btn>>12)&1)||g_pad.lx<-16000, dr=((btn>>14)&1)||g_pad.lx>16000;
     int ea=(btn>>0)&1, eb=(btn>>1)&1;
     static int pdu,pdd,pdl,pdr;   /* edges on the combined dpad/stick directions */
@@ -478,9 +490,11 @@ static void pause_menu(void){
     pdu=du; pdd=dd; pdl=dl; pdr=dr;
     int e_a = ea && !(prev_btn&1ull), e_b = eb && !((prev_btn>>1)&1);
     int lk=backend_last_key();
-    int lk_edge = lk!=prev_lk && lk!=0;
+    int kseq=backend_key_seq();
+    int lk_edge = kseq!=prev_seq && lk!=0;   /* sequence, not value: a second Esc press has the same value as the opening one */
     const char* lkn = lk_edge? backend_key_name(lk) : NULL;
-    prev_lk=lk; prev_btn=btn;
+    if(lk_edge) LOG("pause: key edge %s btn=%llx ly=%d\n",lkn,(unsigned long long)btn,g_pad.ly);
+    prev_seq=kseq; prev_lk=lk; prev_btn=btn;
 
     if(cap_bit>=0){
       if(lk_edge){
@@ -493,11 +507,16 @@ static void pause_menu(void){
       plat_sleep_ns(8000000);
       continue;
     }
-    if(getenv("SWR_PAUSE_TEST_CLOSE") && guest_ns()>menu_t0+2500000000ull) break;
+    if(getenv("SWR_PAUSE_TEST_CLOSE") && guest_ns()>menu_t0+2500000000ull){ close_reason="auto-test"; break; }
+    { int mx=0,my=0; int ms=backend_mouse_click(&mx,&my);
+      if(ms!=prev_mseq){ prev_mseq=ms;
+        if(mx>=70 && mx<1210 && my>=150){ int item=(my-150)/36; if(item<nitems){ LOG("pause: click item %d at %d,%d\n",item,mx,my);
+          if(sel==item) e_a=1;   /* first click selects, clicking the selected item activates it */
+          else sel=item; } } } }
     if(e_up) sel=(sel+nitems-1)%nitems;
     if(e_dn) sel=(sel+1)%nitems;
     if(lkn && !strcmp(lkn,"Escape")) e_b=1;
-    if(e_b){ if(page){ page=0; sel=6; } else break; }
+    if(e_b){ if(page){ page=0; sel=6; } else { close_reason="esc"; break; } }
     int dir = e_rt? 1 : e_lf? -1 : e_a? 1 : 0;
     if(dir){
       if(page==0){
@@ -514,21 +533,23 @@ static void pause_menu(void){
             kernel_state_resume_all();
             state_trigger(sel==7? 0 : 1);
             if(kernel_state_park_all(3000)){ closed_running=1; goto done; }   /* timeout already resumed everyone */
+            parked=1;
           } break;
           case 9: LOG("pause: quit\n"); process_exit(0); break;
         }
       } else {
-        if(sel<10){ cap_bit=k_pbind_bits[sel]; prev_lk=backend_last_key(); }
+        if(sel<10){ cap_bit=k_pbind_bits[sel]; prev_lk=backend_last_key(); prev_seq=backend_key_seq(); }
         else if(sel==10){ arrows_stick=!arrows_stick; pause_apply("arrows_stick",arrows_stick? "1":"0"); }
         else if(sel==11){ memset(g_pbinds,0,sizeof g_pbinds); pause_write_binds(); }
         else { page=0; sel=6; }
       }
     }
+    if(dir) dirty=1;   /* a value/page change above needs a redraw; sel changes are caught at the top */
     plat_sleep_ns(8000000);
   }
 done:
-  if(!closed_running) kernel_state_resume_all();
-  LOG("pause: menu closed\n");
+  if(!closed_running && parked) kernel_state_resume_all();
+  LOG("pause: menu closed (%s)\n",close_reason);
 }
 
 /* ============================================================ present */

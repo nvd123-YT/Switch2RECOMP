@@ -24,7 +24,7 @@ extern int g_opt_fps;
 
 /* ini remaps like the SDL2 backend's (arrows_stick=1, keymap=LShift:9 for ReMeat) */
 static int g_arrows_stick;
-static unsigned long g_pause_ks=XK_Escape; static unsigned long g_last_key;
+static unsigned long g_pause_ks=XK_Escape; static unsigned long g_last_key; static int g_last_key_seq;
 static struct { unsigned long ks; int bit; } g_remap[16]; static int g_nremap;
 static struct { unsigned long ks; int bit; } g_bind[24]; static int g_nbind; static u64 g_bind_mask; /* ks=0: None:<bit> */
 static unsigned long ks_by_name(const char* n){
@@ -229,6 +229,8 @@ static u64 keymap(KeySym k){
   return d; }
 
 int backend_last_key(void){ return (int)g_last_key; }
+int backend_key_seq(void){ return g_last_key_seq; }
+int backend_mouse_click(int* x, int* y){ if(x)*x=0; if(y)*y=0; return 0; }
 void backend_toggle_fullscreen(void){ set_fullscreen(!g_fullscreen); }
 const char* backend_key_name(int code){
   unsigned long ks=(unsigned long)code;
@@ -257,6 +259,7 @@ static void key_down(XKeyEvent* e){
   KeySym k=XLookupKeysym(e,0);
   g_last_key=k;
   int once=key_once(k,1);
+  if(once) g_last_key_seq++;
   if(k==g_pause_ks && once){ extern volatile int g_pause_req; g_pause_req=1; return; }
   if(k==XK_Return && (e->state&Mod1Mask)){ if(once) set_fullscreen(!g_fullscreen); return; }
   switch(k){

@@ -56,5 +56,7 @@ int plat_ask_open_file(char* out, size_t n, const char* title){ (void)out; (void
 void plat_message(const char* text, int error, int wait){ (void)text; (void)error; (void)wait; }               /* likewise: win32 backend provides it */
 #endif
 int backend_last_key(void){ return 0; }
+int backend_key_seq(void){ return 0; }
+int backend_mouse_click(int* x, int* y){ if(x)*x=0; if(y)*y=0; return 0; }
 const char* backend_key_name(int code){ (void)code; return ""; }
 void backend_toggle_fullscreen(void){ }

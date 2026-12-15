@@ -352,6 +352,8 @@ int  video_has_gl(void);
 void backend_ini(const char* k, const char* v);
 extern volatile int g_pause_req;      /* a backend sets this when the pause key (ini pause_key, default Escape) is pressed */
 int  backend_last_key(void);          /* last keydown code in backend units (scancode/VK/KeySym), for bind capture */
+int  backend_key_seq(void);           /* increments on every fresh keydown: edge detection that survives same-key repeats */
+int  backend_mouse_click(int* x, int* y); /* last left click, coords scaled to 1280x720; returns click sequence (0 = none) */
 const char* backend_key_name(int code); /* SDL-style scancode name for a backend key code ("Space", "LShift", "A"...) */
 void backend_toggle_fullscreen(void);
 void frontend_frame(void);

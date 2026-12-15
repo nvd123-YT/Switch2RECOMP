@@ -24,7 +24,7 @@ extern int g_opt_fps;
    keys=Name:bit,... is a full override: a bit listed there loses its default keys and only the listed
    ones count (None:bit unbinds it). Names are SDL scancode names ("Space", "LShift", "A", "Return", ...) */
 static int g_arrows_stick;
-static int g_pause_sc=SDL_SCANCODE_ESCAPE; static int g_last_key;
+static int g_pause_sc=SDL_SCANCODE_ESCAPE; static int g_last_key, g_last_key_seq, g_mouse_x, g_mouse_y, g_mouse_seq;
 static struct { int sc, bit; } g_remap[16]; static int g_nremap;
 static struct { int sc, bit; } g_bind[24]; static int g_nbind; static u64 g_bind_mask; /* sc=-1: None:<bit> */
 static int scan_by_name(const char* n){
@@ -180,12 +180,14 @@ static u64 keymap_down(const Uint8* ks){
   return b; }
 
 int backend_last_key(void){ return g_last_key; }
+int backend_key_seq(void){ return g_last_key_seq; }
+int backend_mouse_click(int* x, int* y){ if(x)*x=g_mouse_x; if(y)*y=g_mouse_y; return g_mouse_seq; }
 const char* backend_key_name(int code){ return SDL_GetScancodeName(code); }
 void backend_toggle_fullscreen(void){ set_fullscreen(!g_fullscreen); }
 
 static void key_down(SDL_KeyboardEvent* e){
   SDL_Scancode sc=e->keysym.scancode;
-  if(!e->repeat) g_last_key=sc;
+  if(!e->repeat){ g_last_key=sc; g_last_key_seq++; }
   if(sc==SDL_SCANCODE_RETURN && (e->keysym.mod&KMOD_ALT)){ set_fullscreen(!g_fullscreen); return; }
   if(sc==g_pause_sc){ extern volatile int g_pause_req; g_pause_req=1; return; }
   switch(sc){
@@ -213,6 +215,10 @@ void video_poll(void){
   while(SDL_PollEvent(&e)){
     if(e.type==SDL_QUIT){ LOG("window: closed by the user\n"); g_quit=1; }
     else if(e.type==SDL_KEYDOWN && !e.key.repeat) key_down(&e.key);
+    else if(e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT){
+      g_mouse_x= g_ww? (int)(e.button.x*1280/g_ww) : e.button.x;
+      g_mouse_y= g_wh? (int)(e.button.y*720/g_wh) : e.button.y;
+      g_mouse_seq++; }
     else if(e.type==SDL_WINDOWEVENT && e.window.event==SDL_WINDOWEVENT_SIZE_CHANGED){
       int dw=0, dh=0; SDL_GL_GetDrawableSize(g_win,&dw,&dh);
       if(dw>0&&dh>0){ g_ww=dw; g_wh=dh; } }
