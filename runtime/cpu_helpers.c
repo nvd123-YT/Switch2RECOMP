@@ -125,16 +125,18 @@ static f64 fma_raw64_(f64 a, f64 b, f64 c){ return __builtin_fma(a,b,c); }
 #else
 static f32 fma_raw32_(f32 a, f32 b, f32 c){ return (f32)((f64)a*(f64)b+(f64)c); }   /* product is exact in double */
 
-#if !defined(__TINYC__) && (defined(__x86_64__) || defined(__i386__))
+#if !defined(__TINYC__) && !defined(__zig__) && (defined(__x86_64__) || defined(__i386__))
 /* a double FMADD / FMLA rounds once on the console; a*b+c rounds twice and came out one ulp off now and then
-   (checked against qemu's aarch64). The build doesn't assume FMA, so look for it once at run time */
+   (checked against qemu's aarch64). The build doesn't assume FMA, so look for it once at run time.
+   zig cc goes through the cpuid path below: its __builtin_cpu_supports emits a __cpu_model reference
+   in every object, and lld refuses the resulting PC32 reloc when linking a shared library */
 __attribute__((target("fma"))) static f64 fma_hw64_(f64 a, f64 b, f64 c){ return __builtin_fma(a,b,c); }
 static int g_fma_hw=-1;
 static f64 fma_raw64_(f64 a, f64 b, f64 c){
   if(g_fma_hw<0){ __builtin_cpu_init(); g_fma_hw= __builtin_cpu_supports("fma")? 1 : 0; }
   return g_fma_hw? fma_hw64_(a,b,c) : a*b+c; }
-#elif defined(__TINYC__) && defined(__x86_64__)
-/* TCC: same thing with the instruction spelled out (its assembler has no VEX mnemonics, like sqrtsd above).
+#elif (defined(__TINYC__) || defined(__zig__)) && defined(__x86_64__)
+/* TCC/zig: same thing with the instruction spelled out (its assembler has no VEX mnemonics, like sqrtsd above).
    cpuid 1: FMA (ecx 12) and OSXSAVE (ecx 27), xgetbv: the OS keeps the AVX state */
 static int fma_ok_tcc_(void){ u32 a=1, b, c_=0, d;
   __asm__ __volatile__(".byte 0x0f,0xa2" : "+a"(a), "=b"(b), "+c"(c_), "=d"(d));
