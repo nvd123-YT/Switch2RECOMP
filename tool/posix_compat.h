@@ -140,46 +140,27 @@ static void px_open(const char *what, const char *dir)
     if (!stat(w, &st) && S_ISREG(st.st_mode) && (st.st_mode & 0111)) {
         px_quote(d, sizeof d, dir ? px(dir) : ".");
         snprintf(cmd, sizeof cmd, "cd %s && exec %s >/dev/null 2>&1", d, q);
-    } else snprintf(cmd, sizeof cmd, "xdg-open %s >/dev/null 2>&1", q);
+    }
+#if defined(__APPLE__)
+    else snprintf(cmd, sizeof cmd, "open %s >/dev/null 2>&1", q);   /* folders/files: Finder/default app */
+#else
+    else snprintf(cmd, sizeof cmd, "xdg-open %s >/dev/null 2>&1", q);
+#endif
     px_sh(cmd);
 }
 
-/* macOS: the native chooser via osascript. zenity/kdialog don't exist there, so without this the
-   Recompile tile (and every other picker) silently does nothing. the script goes to a temp file so
-   titles with quotes/apostrophes need no shell escaping beyond the AppleScript string itself */
+/* macOS: NSOpenPanel in-process (openpanel.m). zenity/kdialog don't exist there, and an
+   osascript chooser can open behind the app, so without a native panel the Recompile tile
+   and every other picker silently look dead */
 #if defined(__APPLE__)
-static int px_dialog_mac(char *out, size_t n, const char *title, int folder)
-{
-    char esc[700], script[900], tmp[] = "/tmp/swr-dialog.XXXXXX";
-    int e = 0;
-    for (const char *p = title; *p && e < 690; p++) {
-        if (*p == '\\' || *p == '"') esc[e++] = '\\';
-        esc[e++] = *p;
-    }
-    esc[e] = 0;
-    snprintf(script, sizeof script, "POSIX path of (choose %s with prompt \"%s\")\n", folder ? "folder" : "file", esc);
-    int fd = mkstemp(tmp);
-    if (fd < 0) return 0;
-    (void)!write(fd, script, strlen(script));
-    close(fd);
-    char cmd[300];
-    snprintf(cmd, sizeof cmd, "osascript %s 2>/dev/null", tmp);
-    FILE *p = popen(cmd, "r");
-    unlink(tmp);
-    if (!p) return 0;
-    out[0] = 0;
-    if (!fgets(out, (int)n, p)) out[0] = 0;
-    pclose(p);
-    out[strcspn(out, "\r\n")] = 0;
-    return out[0] != 0;
-}
+int px_open_panel(char *out, size_t n, const char *title, int folder);
 #endif
 
-/* zenity, else kdialog (macOS: osascript). 0 if neither is there or the user cancelled */
+/* zenity, else kdialog (macOS: NSOpenPanel). 0 if neither is there or the user cancelled */
 static int px_dialog(char *out, size_t n, const char *title, int folder, const char *filter_zenity, const char *filter_kde)
 {
 #if defined(__APPLE__)
-    return px_dialog_mac(out, n, title, folder);
+    return px_open_panel(out, n, title, folder);
 #else
     char cmd[2048], t[600];
     px_quote(t, sizeof t, title);
