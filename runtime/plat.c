@@ -726,7 +726,16 @@ int plat_ask_open_file(char* out, size_t n, const char* title){
 #else
   if(!getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY")) return 0;
   char cmd[2048], t[600];
-  px_quote(t,sizeof t,title);
+  { /* single-quote the title for the shell (px_quote only exists in the launcher tool) */
+    size_t k=0;
+    if(k<sizeof t-1) t[k++]='\'';
+    for(const char* s=title; *s && k+5<sizeof t; s++){
+      if(*s=='\''){ memcpy(t+k,"'\\''",4); k+=4; }
+      else t[k++]=*s;
+    }
+    if(k<sizeof t-1) t[k++]='\'';
+    t[k]=0;
+  }
   if(!system("command -v zenity >/dev/null 2>&1"))
     snprintf(cmd,sizeof cmd,"zenity --file-selection --title=%s 2>/dev/null",t);
   else if(!system("command -v kdialog >/dev/null 2>&1"))
