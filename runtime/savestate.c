@@ -311,6 +311,26 @@ void state_tick(void){
       else if(stage==1 && el>14000){ stage=2; g_state_busy=1; state_load_slot(99); g_state_busy=0; }
       else if(stage==2 && el>20000){ stage=3; g_state_busy=1; rw_rewind(); g_state_busy=0; }
     } }
+  /* SWR_SAVES="slot@ms,slot@ms": save those slots at those elapsed times (memory-scan / cheat hunting) */
+  { static u64 t0; static char spec[256]; static int parsed, fired[16];
+    const char* e=getenv("SWR_SAVES");
+    if(e && !parsed){
+      parsed=1; snprintf(spec,sizeof spec,"%s",e);
+      if(!t0) t0=plat_ns();
+    }
+    if(parsed && spec[0]){
+      u64 el=(plat_ns()-t0)/1000000ull;
+      char buf[256]; snprintf(buf,sizeof buf,"%s",spec);
+      int i=0; char* saveptr=NULL;
+      for(char* tok=strtok_r(buf,",",&saveptr); tok; tok=strtok_r(NULL,",",&saveptr), i++){
+        if(i>=16) break;
+        if(fired[i]) continue;
+        int slot; long ms;
+        if(sscanf(tok,"%d@%ld",&slot,&ms)==2 && el>=(u64)ms){
+          fired[i]=1; g_state_busy=1; state_save_slot(slot); g_state_busy=0;
+        }
+      }
+    } }
   if(g_load_state[0]){ char p[1024]; strncpy(p,g_load_state,sizeof p-1); p[sizeof p-1]=0; g_load_state[0]=0;
     size_t len=0; void* buf=state_read_file(p,&len);
     if(buf){ g_state_busy=1; state_restore_mem(buf,len); free(buf); g_state_busy=0; }

@@ -416,6 +416,7 @@ static void pause_menu(void){
   int page=0, sel=0, cap_bit=-1, closed_running=0;
   u64 prev_btn=g_pad.buttons; int prev_lk=backend_last_key();   /* sync edges so a held key doesn't instantly confirm */
   int dumped=0;
+  u64 menu_t0=guest_ns();   /* SWR_PAUSE_TEST_CLOSE=1: auto-close after ~2.5 s (headless pause-menu test) */
   static const int fps_vals[]={1,0,30};
   static const char* const fps_names[]={"60","Unlimited","30 shown"};
   static const float res_vals[]={0.5f,0.75f,1,1.5f,2,3,4,6,8};
@@ -465,6 +466,9 @@ static void pause_menu(void){
       if(f){ fprintf(f,"P6\n1280 720\n255\n"); for(int i=0;i<1280*720;i++){ unsigned char rgb[3]={(unsigned char)(g_pause_fb[i]&0xFF),(unsigned char)((g_pause_fb[i]>>8)&0xFF),(unsigned char)((g_pause_fb[i]>>16)&0xFF)}; fwrite(rgb,1,3,f); } fclose(f); LOG("pause: wrote /tmp/pause-menu.ppm\n"); } }
 
     /* ---- input ---- */
+    video_poll(); hid_update();   /* pump events + pad state like the frontend loop does: without this the
+                                     menu never sees a key and sits parked forever (the whole game frozen) */
+    if(g_quit) break;             /* window closed while in the menu: resume threads, main loop exits */
     u64 btn=g_pad.buttons;
     int du=((btn>>13)&1)||g_pad.ly<-16000, dd=((btn>>15)&1)||g_pad.ly>16000;
     int dl=((btn>>12)&1)||g_pad.lx<-16000, dr=((btn>>14)&1)||g_pad.lx>16000;
@@ -489,6 +493,7 @@ static void pause_menu(void){
       plat_sleep_ns(8000000);
       continue;
     }
+    if(getenv("SWR_PAUSE_TEST_CLOSE") && guest_ns()>menu_t0+2500000000ull) break;
     if(e_up) sel=(sel+nitems-1)%nitems;
     if(e_dn) sel=(sel+1)%nitems;
     if(lkn && !strcmp(lkn,"Escape")) e_b=1;
