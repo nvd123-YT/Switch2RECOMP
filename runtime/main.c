@@ -670,7 +670,10 @@ static int ensure_romfs(void){
     return 0;
   }
   char game[1100], keys[1100], upd[1100] = "", dlc[1100] = "";
-  if(!plat_ask_open_file(game,sizeof game,"Pick your game dump (.nsp, .xci or .nup)")) return 0;
+  if(!plat_ask_open_file(game,sizeof game,"Pick your game dump (.nsp, .xci or .nup)")){
+    plat_message("No game dump was selected, so the game can't start yet.\n\nRun it again and pick your dump (.nsp/.xci/.nup) when asked.\n(On Linux the picker needs zenity or kdialog installed.)",1,1);
+    return 0;
+  }
   { /* .nup dumps are unencrypted: no keys needed */
     size_t gl=strlen(game);
     int is_nup = gl>4 && !strcasecmp(game+gl-4,".nup");
@@ -704,7 +707,7 @@ static int ensure_romfs(void){
   }
   const char* py="python3";
 #if defined(_WIN32)
-  py="python";
+  py= system("py -3 --version >nul 2>&1")==0? "py -3" : "python";   /* the py launcher works where python/python3 are Store stubs */
 #else
   if(system("command -v python3 >/dev/null 2>&1")) py="python";
 #endif
@@ -715,7 +718,7 @@ static int ensure_romfs(void){
   char uppart[2600]="", dlcpart[2600]="";
   if(upd[0]){ shell_quote(q6,sizeof q6,upd); snprintf(uppart,sizeof uppart," --update=%s",q6); }
   if(dlc[0]){ shell_quote(q7,sizeof q7,dlc); snprintf(dlcpart,sizeof dlcpart," --dlc=%s",q7); }
-  snprintf(cmd,sizeof cmd,"%s %s --game=%s%s%s%s%s --dest=%s",py,q1,q2, keys[0]? " --keys=":"", keys[0]? q3:"", tkpart, uppart, dlcpart, q4);
+  snprintf(cmd,sizeof cmd,"%s %s --game=%s%s%s%s%s%s --dest=%s",py,q1,q2, keys[0]? " --keys=":"", keys[0]? q3:"", tkpart, uppart, dlcpart, q4);
   LOG("first launch: extracting your dump with %s\n",cmd);
   plat_message("Extracting your game dump now - this can take a minute or two. The game starts right after.",0,0);
   int rc=system(cmd);

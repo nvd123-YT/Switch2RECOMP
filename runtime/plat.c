@@ -716,11 +716,11 @@ int plat_ask_open_file(char* out, size_t n, const char* title){
   (void)!write(fd,script,strlen(script)); close(fd);
   char cmd[300]; snprintf(cmd,sizeof cmd,"osascript %s 2>/dev/null",tmp);
   FILE* p=popen(cmd,"r");
-  unlink(tmp);
-  if(!p) return 0;
+  if(!p){ unlink(tmp); return 0; }
   out[0]=0;
   if(!fgets(out,(int)n,p)) out[0]=0;
   pclose(p);
+  unlink(tmp);   /* only now: osascript opens the script after we fork, unlinking earlier raced it */
   out[strcspn(out,"\r\n")]=0;
   return out[0]!=0;
 #else
