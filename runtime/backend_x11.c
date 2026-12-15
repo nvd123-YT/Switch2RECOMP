@@ -24,6 +24,7 @@ extern int g_opt_fps;
 
 /* ini remaps like the SDL2 backend's (arrows_stick=1, keymap=LShift:9 for ReMeat) */
 static int g_arrows_stick;
+static unsigned long g_pause_ks=XK_Escape; static unsigned long g_last_key;
 static struct { unsigned long ks; int bit; } g_remap[16]; static int g_nremap;
 static struct { unsigned long ks; int bit; } g_bind[24]; static int g_nbind; static u64 g_bind_mask; /* ks=0: None:<bit> */
 static unsigned long ks_by_name(const char* n){
@@ -41,6 +42,7 @@ static unsigned long ks_by_name(const char* n){
 
 void backend_ini(const char* k, const char* v){
   if(!strcmp(k,"arrows_stick")) g_arrows_stick=atoi(v);
+  else if(!strcmp(k,"pause_key")){ unsigned long ks=ks_by_name(v); if(ks) g_pause_ks=ks; }
   else if(!strcmp(k,"keys")){ g_nbind=0; g_bind_mask=0; const char* p=v;
     while(*p && g_nbind<24){ char nm[32]; int i=0; while(*p && *p!=':' && *p!=',' && i<31) nm[i++]=*p++; nm[i]=0;
       if(*p!=':') break; p++; int bit=atoi(p); while(*p && *p!=',') p++; if(*p==',') p++;
@@ -226,6 +228,22 @@ static u64 keymap(KeySym k){
   for(int i=0;i<g_nbind;i++) if(g_bind[i].ks && k==g_bind[i].ks) d|=1ull<<g_bind[i].bit;
   return d; }
 
+int backend_last_key(void){ return (int)g_last_key; }
+void backend_toggle_fullscreen(void){ set_fullscreen(!g_fullscreen); }
+const char* backend_key_name(int code){
+  unsigned long ks=(unsigned long)code;
+  static const struct { unsigned long ks; const char* n; } t[]={
+    {XK_space,"Space"},{XK_Return,"Return"},{XK_KP_Enter,"Return"},{XK_Tab,"Tab"},{XK_Caps_Lock,"CapsLock"},
+    {XK_BackSpace,"Backspace"},{XK_Escape,"Escape"},{XK_Delete,"Delete"},{XK_Home,"Home"},{XK_End,"End"},
+    {XK_Prior,"PageUp"},{XK_Next,"PageDown"},{XK_Left,"Left"},{XK_Up,"Up"},{XK_Right,"Right"},{XK_Down,"Down"},
+    {XK_Shift_L,"LShift"},{XK_Shift_R,"RShift"},{XK_Control_L,"LCtrl"},{XK_Control_R,"RCtrl"},
+    {XK_Alt_L,"LAlt"},{XK_Alt_R,"RAlt"},{0,NULL}};
+  static char bufs[4][16]; static int bi; char* b=bufs[bi++&3]; b[0]=0;
+  for(int i=0;t[i].n;i++) if(t[i].ks==ks){ snprintf(b,16,"%s",t[i].n); return b; }
+  if(ks>=XK_F1 && ks<=XK_F12){ snprintf(b,16,"F%lu",ks-XK_F1+1); return b; }
+  if((ks>='a'&&ks<='z')||(ks>='0'&&ks<='9')){ b[0]=(char)toupper((int)ks); b[1]=0; return b; }
+  return b; }
+
 /* one-shot keys act on the first press only, not on auto-repeat */
 static int key_once(KeySym k, int down){
   static KeySym held[8]; int i;
@@ -237,7 +255,9 @@ static int key_once(KeySym k, int down){
 
 static void key_down(XKeyEvent* e){
   KeySym k=XLookupKeysym(e,0);
+  g_last_key=k;
   int once=key_once(k,1);
+  if(k==g_pause_ks && once){ extern volatile int g_pause_req; g_pause_req=1; return; }
   if(k==XK_Return && (e->state&Mod1Mask)){ if(once) set_fullscreen(!g_fullscreen); return; }
   switch(k){
     case XK_Escape: g_quit=1; return;

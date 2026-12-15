@@ -42,6 +42,11 @@ static void vec_i32(Vec* v, i32 x){ vec_put(v,&x,4); }
 
 typedef struct { Vec* v; u32 nblocks; } CapCtx;
 extern int g_identity_mem;
+#if defined(_WIN32) && defined(_MSC_VER)
+#define CAP_TLS __declspec(thread)
+#else
+#define CAP_TLS __thread
+#endif
 static int page_nonzero(const u8* p){
   static const u8 zero[4096];
 #if defined(__linux__) || defined(__APPLE__)
@@ -52,7 +57,7 @@ static int page_nonzero(const u8* p){
      host pages are 16K, so the answer is cached per host page). identity-mapped memory (Linux
      vulkan renderer) can be file-backed, where a non-resident page may still have contents: scan it */
   if(!g_identity_mem){
-    static const u8* hp_base; static int hp_resident; static size_t hp_ps;
+    static CAP_TLS const u8* hp_base; static CAP_TLS int hp_resident; static size_t hp_ps;   /* per scan worker */
     if(!hp_ps){ long v=sysconf(_SC_PAGESIZE); hp_ps= v>0? (size_t)v : 4096; }
     const u8* hp=(const u8*)((uintptr_t)p & ~(uintptr_t)(hp_ps-1));
     if(hp!=hp_base){ char vec=0; hp_base=hp;
@@ -61,13 +66,64 @@ static int page_nonzero(const u8* p){
   }
 #endif
   return memcmp(p,zero,4096)!=0; }
+/* the scan is the expensive part of a capture (every resident page is memcmped) and every guest
+   thread is parked meanwhile, so scan big blocks in parallel: detached plat_threads with a
+   condvar handshake (worker sets done, main reads results, then releases it to free itself) */
+typedef struct { PMutex m; PCond cv; int done, release; const u8* base; u32 lo, hi; u32* idx; int n, cap; } ScanJob;
+static void scan_range(ScanJob* j){
+  for(u32 i=j->lo;i<j->hi;i++) if(page_nonzero(j->base+(u64)i*4096)){
+    if(j->n>=j->cap){ j->cap=j->cap? j->cap*2 : 1024; j->idx=realloc(j->idx,sizeof(u32)*j->cap); } j->idx[j->n++]=i; } }
+static void scan_worker(void* p){
+  ScanJob* j=p;
+  scan_range(j);
+  pm_lock(&j->m);
+  j->done=1; pc_signal(&j->cv);
+  while(!j->release) pc_wait(&j->cv,&j->m,-1);
+  pm_unlock(&j->m);
+  free(j);   /* idx ownership passed to the main thread */
+}
+
 static void cap_block(u64 addr, u64 size, u32 state, u32 perm, void* arg){
   CapCtx* c=arg; Vec* v=c->v; c->nblocks++;
   vec_u64(v,addr); vec_u64(v,size); vec_u32(v,state); vec_u32(v,perm);
   u32 npages=(u32)(size>>12);
-  u32* idx=NULL; int nidx=0, capidx=0;
-  for(u32 i=0;i<npages;i++) if(page_nonzero(GP(addr+(u64)i*4096))){
-    if(nidx>=capidx){ capidx=capidx?capidx*2:1024; idx=realloc(idx,sizeof(u32)*capidx); } idx[nidx++]=i; }
+  u32* idx=NULL; int nidx=0;
+  int nw=0;
+  if(npages>=8192){
+    nw=plat_ncpu(); if(nw>8) nw=8; if(nw<2) nw=2;
+  }
+  if(nw>=2){
+    ScanJob* jobs[8]; int spawned[8]={0};
+    u32 chunk=(npages+nw-1)/nw;
+    for(int w=0;w<nw;w++){
+      ScanJob* j=calloc(1,sizeof *j);
+      j->base=GP(addr); j->lo=w*chunk; j->hi= j->lo+chunk>npages? npages : j->lo+chunk;
+      pm_init(&j->m); pc_init(&j->cv);
+      jobs[w]=j;
+      if(w>0) spawned[w]= plat_thread(scan_worker,j,(size_t)1<<20)==0;
+    }
+    scan_range(jobs[0]);
+    for(int w=1;w<nw;w++) if(!spawned[w]) scan_range(jobs[w]);   /* spawn failed: do it here */
+    for(int w=1;w<nw;w++) if(spawned[w]){
+      pm_lock(&jobs[w]->m);
+      while(!jobs[w]->done) pc_wait(&jobs[w]->cv,&jobs[w]->m,-1);
+      pm_unlock(&jobs[w]->m);
+    }
+    int total=0;
+    for(int w=0;w<nw;w++) total+=jobs[w]->n;
+    idx=malloc(sizeof(u32)*(total?total:1)); nidx=0;
+    for(int w=0;w<nw;w++){
+      if(jobs[w]->n) memcpy(idx+nidx,jobs[w]->idx,sizeof(u32)*jobs[w]->n);
+      nidx+=jobs[w]->n;
+      free(jobs[w]->idx);
+      if(spawned[w]){ pm_lock(&jobs[w]->m); jobs[w]->release=1; pc_signal(&jobs[w]->cv); pm_unlock(&jobs[w]->m); }
+      else free(jobs[w]);
+    }
+  } else {
+    int capidx=0;
+    for(u32 i=0;i<npages;i++) if(page_nonzero(GP(addr+(u64)i*4096))){
+      if(nidx>=capidx){ capidx=capidx?capidx*2:1024; idx=realloc(idx,sizeof(u32)*capidx); } idx[nidx++]=i; }
+  }
   vec_u32(v,(u32)nidx);
   for(int i=0;i<nidx;i++) vec_u32(v,idx[i]);
   for(int i=0;i<nidx;i++) vec_put(v,GP(addr+(u64)idx[i]*4096),4096);
@@ -75,10 +131,12 @@ static void cap_block(u64 addr, u64 size, u32 state, u32 perm, void* arg){
 }
 
 static int state_capture_mem(void** out, size_t* outlen){
+  static size_t cap_hint;
   u64 cap_t0=plat_ns();
   if(kernel_state_park_all(3000)) return -1;
   gpu_gl_state_quiesce();
   Vec v={0};
+  if(cap_hint){ v.p=malloc(cap_hint); v.cap=cap_hint; }   /* last capture's size: no regrow copying */
   StateThread ths[256]; int nt=kernel_state_snapshot_threads(ths,256);
   vec_u32(&v,ST_MAGIC); vec_u32(&v,ST_VERSION); vec_u64(&v,g_title_id); vec_u64(&v,guest_ns());
   vec_u32(&v,(u32)nt);
@@ -98,7 +156,8 @@ static int state_capture_mem(void** out, size_t* outlen){
     vec_u32(&v,t->cpu.excl_size); vec_u32(&v,t->cpu.excl_on); }
   { CapCtx cc={&v,0}; mem_blocks_each(cap_block,&cc); memcpy(v.p+nblk_at,&cc.nblocks,4); }
   *out=v.p; *outlen=v.n;
-  { u64 ms=(plat_ns()-cap_t0)/1000000ull; if(ms>500) WARN("savestate: capture took %llu ms (the game was frozen that long)\n",(unsigned long long)ms); }
+  cap_hint=v.n;
+  { u64 ms=(plat_ns()-cap_t0)/1000000ull; if(ms>150) WARN("savestate: capture took %llu ms (the game was frozen that long)\n",(unsigned long long)ms); }
   kernel_state_resume_all();
   return 0;
 }

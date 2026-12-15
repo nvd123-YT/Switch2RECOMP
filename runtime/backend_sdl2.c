@@ -24,6 +24,7 @@ extern int g_opt_fps;
    keys=Name:bit,... is a full override: a bit listed there loses its default keys and only the listed
    ones count (None:bit unbinds it). Names are SDL scancode names ("Space", "LShift", "A", "Return", ...) */
 static int g_arrows_stick;
+static int g_pause_sc=SDL_SCANCODE_ESCAPE; static int g_last_key;
 static struct { int sc, bit; } g_remap[16]; static int g_nremap;
 static struct { int sc, bit; } g_bind[24]; static int g_nbind; static u64 g_bind_mask; /* sc=-1: None:<bit> */
 static int scan_by_name(const char* n){
@@ -50,6 +51,8 @@ void backend_ini(const char* k, const char* v){
     while(*p && g_nremap<16){ char nm[32]; int i=0; while(*p && *p!=':' && *p!=',' && i<31) nm[i++]=*p++; nm[i]=0;
       if(*p!=':') break; p++; int bit=atoi(p); while(*p && *p!=',') p++; if(*p==',') p++;
       int sc=scan_by_name(nm); if(sc>=0 && bit>=0 && bit<16){ g_remap[g_nremap].sc=sc; g_remap[g_nremap].bit=bit; g_nremap++; } } }
+  else if(!strcmp(k,"pause_key")){ int sc=scan_by_name(v); if(sc>0) g_pause_sc=sc; }
+  else if(!strcmp(k,"forced_vsync")){ if(g_ctx) SDL_GL_SetSwapInterval(atoi(v)? 1 : 0); }
   else if(!strcmp(k,"fullscreen")) g_want_fs=atoi(v);
   else if(!strcmp(k,"seconds")) g_seconds=atoi(v);
   else if(!strcmp(k,"frames")) g_maxframes=atoi(v);
@@ -176,9 +179,15 @@ static u64 keymap_down(const Uint8* ks){
 #undef K
   return b; }
 
+int backend_last_key(void){ return g_last_key; }
+const char* backend_key_name(int code){ return SDL_GetScancodeName(code); }
+void backend_toggle_fullscreen(void){ set_fullscreen(!g_fullscreen); }
+
 static void key_down(SDL_KeyboardEvent* e){
   SDL_Scancode sc=e->keysym.scancode;
+  if(!e->repeat) g_last_key=sc;
   if(sc==SDL_SCANCODE_RETURN && (e->keysym.mod&KMOD_ALT)){ set_fullscreen(!g_fullscreen); return; }
+  if(sc==g_pause_sc){ extern volatile int g_pause_req; g_pause_req=1; return; }
   switch(sc){
     case SDL_SCANCODE_ESCAPE: g_quit=1; return;
     case SDL_SCANCODE_F11: set_fullscreen(!g_fullscreen); return;

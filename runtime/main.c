@@ -100,6 +100,14 @@ void vt_set(int on){
   pm_lock(&g_vt_m); vt_rebase(plat_ns()-g_t0,1.0); g_vt_fr=0; g_vt_lastfr=0; pm_unlock(&g_vt_m);
   g_vt_on= on && g_opt_rec_smooth; }
 
+/* sleep until a deadline: one long nanosleep overshoots by a millisecond or more (visible as
+   frame-time jitter at a locked 60), so sleep in chunks and yield the last stretch */
+static void pace_sleep(u64 deadline){
+  for(;;){ u64 now=plat_ns(); if(now>=deadline) return;
+    u64 rem=deadline-now;
+    if(rem>3000000ull) plat_sleep_ns((i64)(rem-2000000ull));
+    else plat_yield(); } }
+
 /* vsync ticks on guest time */
 static void vsync_tick_vt(void){
   static u64 next; if(!g_vt_on){ next=0; vi_vsync_tick(); return; }
@@ -228,6 +236,7 @@ static const IniOpt INI_DISPLAY[]={
   {"docked","0","1 = TV mode (1920x1080 / 1600x900 games), 0 = handheld mode (1280x720)"},
   {"aspect","keep","keep = letterboxed like the console, fill = cover the window (ultrawide, crops the edges), stretch = fill distorted"},
   {"fullscreen","1","1 = start in fullscreen (F11 or Alt+Enter toggles it in game)"},
+  {"pause_key","Escape","Key that opens the pause/settings menu (SDL scancode name: Escape, Return, F2...);\n;   the default Escape no longer quits directly (the menu has Quit); rebind it here to restore Esc=quit"},
   {"language","1","Game language: 0 Japanese, 1 English (US), 2 French, 3 German, 4 Italian, 5 Spanish,\n;   6 Chinese, 7 Korean, 8 Dutch, 9 Portuguese, 10 Russian, 11 Taiwanese, 12 English (UK),\n;   13 French (Canada), 14 Spanish (Latin America)"},
   {"keyboard_text","Player","What the on-screen keyboard answers when a game asks you to type something (names...)"},
   {NULL,NULL,NULL}};
@@ -314,8 +323,8 @@ void ini_write(void){
   fprintf(f,";  %s - SwitchRecomp settings\n",g_mod && g_mod->title? g_mod->title : g_exename);
   fprintf(f,";  Edit a value and save: most settings apply live while the game runs\n");
   fprintf(f,";  (docked, language, fullscreen and frame generation apply on restart).\n");
-  fprintf(f,";  Keys in game: F1 help, F3 screenshot, F4 FPS limit, F5 trace,\n");
-  fprintf(f,";  F7 record video, F8 full-res screenshot, F11 fullscreen.\n");
+  fprintf(f,";  Keys in game: Esc pause menu (settings/controls), F1 help, F3 screenshot,\n");
+  fprintf(f,";  F4 FPS limit, F5 trace, F7 record video, F8 full-res screenshot, F11 fullscreen.\n");
   fprintf(f,"; =====================================================================\n");
   for(int s=0;INI_SECS[s].title;s++){
     fprintf(f,"\n[%s]\n",INI_SECS[s].title);
@@ -336,6 +345,186 @@ void ini_open(const char* path){ strncpy(g_ini_path,path,sizeof g_ini_path-1); i
 void ini_poll(void){
   if(!g_ini_path[0]) return; if(g_ini_dirty){ g_ini_dirty=0; ini_write(); return; } u64 m=file_mtime(g_ini_path); if(!m || m==g_ini_mtime) return;
   g_ini_mtime=m; g_ini_n=0; ini_load(g_ini_path); LOG("settings: %s reloaded\n",g_ini_path); ini_write(); }
+
+/* ============================================================ pause menu (Esc / pause_key)
+   parks every guest thread at an SVC boundary (the savestate machinery), then shows a
+   settings overlay drawn into a CPU framebuffer: frame rate, vsync, resolution, aspect,
+   fullscreen, keyboard bindings (press-a-key capture, stored as the keys= ini override),
+   savestates and quit. Navigation works by keyboard (arrows/WASD), gamepad or the same
+   buttons the game uses. Everything changed here applies live and is written to the ini. */
+#include "font8x8.h"
+volatile int g_pause_req;
+extern int g_opt_aspect;
+static u32* g_pause_fb;
+static char g_pbinds[16][24];
+static const char* const k_pbind_default[16] = {
+  [0]="Space", [1]="Z", [2]="C", [3]="V", [6]="Q", [7]="E", [8]="1", [9]="3", [10]="Return", [11]="Backspace" };
+static const int k_pbind_bits[] = {0,1,2,3,6,7,8,9,10,11};
+static const char* const k_pbind_labels[] = {"A (bottom)","B (right)","X (top)","Y (left)","L","R","ZL","ZR","+ (Plus)","- (Minus)"};
+#define PCOL(r,g,b) ((u32)(r)|((u32)(g)<<8)|((u32)(b)<<16)|(0xFFu<<24))
+
+static void ptxt(int x,int y,const char* s,u32 col,int sc){
+  int cx=x;
+  for(int i=0;s[i];i++){
+    unsigned char c=(unsigned char)s[i];
+    if(c=='\n'){ y+=16*sc; cx=x; continue; }
+    const unsigned char* g=font8x8_basic[c&0x7F];   /* row-major: byte = row, bit 0 = leftmost pixel */
+    for(int r=0;r<8;r++) for(int b=0;b<8;b++) if(g[r]&(1<<b))
+      for(int dy=0;dy<sc;dy++) for(int dx=0;dx<sc;dx++){
+        int px=cx+b*sc+dx, py=y+r*sc+dy;
+        if(px>=0&&px<1280&&py>=0&&py<720) g_pause_fb[py*1280+px]=col;
+      }
+    cx+=8*sc;
+  }
+}
+static void prect(int x,int y,int w,int h,u32 col){
+  for(int py=y;py<y+h;py++) if(py>=0&&py<720) for(int px=x;px<x+w;px++) if(px>=0&&px<1280) g_pause_fb[py*1280+px]=col;
+}
+
+static void pause_apply(const char* k,const char* v){ ini_set(k,v); ini_apply(k,v); }
+
+static void pause_load_binds(void){
+  memset(g_pbinds,0,sizeof g_pbinds);
+  const char* p=ini_get("keys","");
+  while(*p){
+    char nm[24]; int i=0;
+    while(*p && *p!=':' && *p!=',' && i<23) nm[i++]=*p++;
+    nm[i]=0;
+    if(*p!=':') break;
+    p++; int bit=atoi(p);
+    while(*p && *p!=',') p++;
+    if(*p==',') p++;
+    if(bit>=0 && bit<16 && nm[0]) snprintf(g_pbinds[bit],sizeof g_pbinds[bit],"%s",nm);
+  }
+}
+static void pause_write_binds(void){
+  char buf[1024]={0};
+  for(int i=0;i<16;i++) if(g_pbinds[i][0]){
+    char ent[40]; snprintf(ent,sizeof ent,"%s%s:%d",buf[0]?",":"",g_pbinds[i],i);
+    strncat(buf,ent,sizeof buf-strlen(buf)-1);
+  }
+  pause_apply("keys",buf);
+}
+
+static void pause_menu(void){
+  extern void state_trigger(int);
+  if(kernel_state_park_all(3000)){ LOG("pause: a thread did not reach an SVC, menu skipped\n"); return; }
+  LOG("pause: menu open\n");
+  if(!g_pause_fb) g_pause_fb=malloc(1280*720*4);
+  pause_load_binds();
+  int arrows_stick=atoi(ini_get("arrows_stick","0"));
+  int page=0, sel=0, cap_bit=-1, closed_running=0;
+  u64 prev_btn=g_pad.buttons; int prev_lk=backend_last_key();   /* sync edges so a held key doesn't instantly confirm */
+  int dumped=0;
+  static const int fps_vals[]={1,0,30};
+  static const char* const fps_names[]={"60","Unlimited","30 shown"};
+  static const float res_vals[]={0.5f,0.75f,1,1.5f,2,3,4,6,8};
+  static const char* const aspect_names[]={"keep","fill","stretch"};
+  for(;;){
+    /* ---- compose ---- */
+    for(int i=0;i<1280*720;i++) g_pause_fb[i]=PCOL(22,26,34);
+    ptxt(90,54,"Paused",PCOL(235,235,235),3);
+    ptxt(90,96,page? "Controls - select a button, then press a key (Esc cancel, Backspace clear)"
+                   : "Arrows/WASD or stick move, Enter/Space confirms, Esc closes",PCOL(150,160,170),2);
+    int nitems = page? 13 : 10;
+    const int ry0=150, rh=36;
+    if(sel>=nitems) sel=nitems-1;
+    for(int i=0;i<nitems;i++){
+      int y=ry0+i*rh;
+      if(i==sel) prect(70,y-5,1140,rh-4,PCOL(48,60,80));
+      char val[64]; val[0]=0;
+      const char* label="";
+      if(page==0){
+        switch(i){
+          case 0: label="Resume"; break;
+          case 1: { label="Frame rate limit"; int fi=0; for(int k=0;k<3;k++) if(g_opt_fps==fps_vals[k]) fi=k; snprintf(val,sizeof val,"< %s >",fps_names[fi]); } break;
+          case 2: label="VSync"; snprintf(val,sizeof val,"< %s >",g_opt_vsync? "On":"Off"); break;
+          case 3: { label="Resolution"; int bi=0; float bd=1e9f; for(int k=0;k<9;k++){ float d=g_opt_resf-res_vals[k]; if(d<0)d=-d; if(d<bd){bd=d;bi=k;} } snprintf(val,sizeof val,"< x%g >",res_vals[bi]); } break;
+          case 4: label="Aspect ratio"; snprintf(val,sizeof val,"< %s >",aspect_names[g_opt_aspect>=0&&g_opt_aspect<3? g_opt_aspect:0]); break;
+          case 5: label="Fullscreen (toggle)"; break;
+          case 6: label="Controls..."; break;
+          case 7: label="Save state (F9)"; break;
+          case 8: label="Load state (F10)"; break;
+          case 9: label="Quit game"; break;
+        }
+      } else {
+        if(i<10){ label=k_pbind_labels[i]; int bit=k_pbind_bits[i];
+          if(cap_bit==bit) snprintf(val,sizeof val,"Press a key...");
+          else snprintf(val,sizeof val,"< %s >",g_pbinds[bit][0]? (!strcmp(g_pbinds[bit],"None")? "None (unbound)" : g_pbinds[bit]) : k_pbind_default[bit]); }
+        else if(i==10){ label="Arrows as left stick"; snprintf(val,sizeof val,"< %s >",arrows_stick? "On":"Off"); }
+        else if(i==11) label="Reset keyboard controls";
+        else label="Back";
+      }
+      ptxt(110,y+4,label,PCOL(225,225,225),2);
+      if(val[0]) ptxt(760,y+4,val,PCOL(120,205,240),2);
+    }
+    ptxt(90,690,"Enter/Space confirm  Esc back  (changes apply immediately and are saved)",PCOL(130,140,150),1);
+    video_present_rgba(g_pause_fb,1280,720,1280);
+    if(!dumped && getenv("SWR_PAUSE_TEST")){ dumped=1;   /* debug snapshot of the overlay itself */
+      FILE* f=fopen("/tmp/pause-menu.ppm","wb");
+      if(f){ fprintf(f,"P6\n1280 720\n255\n"); for(int i=0;i<1280*720;i++){ unsigned char rgb[3]={(unsigned char)(g_pause_fb[i]&0xFF),(unsigned char)((g_pause_fb[i]>>8)&0xFF),(unsigned char)((g_pause_fb[i]>>16)&0xFF)}; fwrite(rgb,1,3,f); } fclose(f); LOG("pause: wrote /tmp/pause-menu.ppm\n"); } }
+
+    /* ---- input ---- */
+    u64 btn=g_pad.buttons;
+    int du=((btn>>13)&1)||g_pad.ly<-16000, dd=((btn>>15)&1)||g_pad.ly>16000;
+    int dl=((btn>>12)&1)||g_pad.lx<-16000, dr=((btn>>14)&1)||g_pad.lx>16000;
+    int ea=(btn>>0)&1, eb=(btn>>1)&1;
+    static int pdu,pdd,pdl,pdr;   /* edges on the combined dpad/stick directions */
+    int e_up=du&&!pdu, e_dn=dd&&!pdd, e_lf=dl&&!pdl, e_rt=dr&&!pdr;
+    pdu=du; pdd=dd; pdl=dl; pdr=dr;
+    int e_a = ea && !(prev_btn&1ull), e_b = eb && !((prev_btn>>1)&1);
+    int lk=backend_last_key();
+    int lk_edge = lk!=prev_lk && lk!=0;
+    const char* lkn = lk_edge? backend_key_name(lk) : NULL;
+    prev_lk=lk; prev_btn=btn;
+
+    if(cap_bit>=0){
+      if(lk_edge){
+        if(!strcmp(lkn,"Escape")){ /* cancel */ }
+        else if(!strcmp(lkn,"Backspace")) snprintf(g_pbinds[cap_bit],sizeof g_pbinds[cap_bit],"None");
+        else snprintf(g_pbinds[cap_bit],sizeof g_pbinds[cap_bit],"%s",lkn);
+        if(strcmp(lkn,"Escape")) pause_write_binds();
+        cap_bit=-1;
+      }
+      plat_sleep_ns(8000000);
+      continue;
+    }
+    if(e_up) sel=(sel+nitems-1)%nitems;
+    if(e_dn) sel=(sel+1)%nitems;
+    if(lkn && !strcmp(lkn,"Escape")) e_b=1;
+    if(e_b){ if(page){ page=0; sel=6; } else break; }
+    int dir = e_rt? 1 : e_lf? -1 : e_a? 1 : 0;
+    if(dir){
+      if(page==0){
+        char vb[32];
+        switch(sel){
+          case 0: goto done;
+          case 1: { int fi=0; for(int k=0;k<3;k++) if(g_opt_fps==fps_vals[k]) fi=k; fi=(fi+dir+3)%3; snprintf(vb,sizeof vb,"%d",fps_vals[fi]); pause_apply("fps_limit",vb); } break;
+          case 2: pause_apply("forced_vsync",g_opt_vsync? "0":"1"); break;
+          case 3: { int bi=0; float bd=1e9f; for(int k=0;k<9;k++){ float d=g_opt_resf-res_vals[k]; if(d<0)d=-d; if(d<bd){bd=d;bi=k;} } bi=(bi+dir+9)%9; snprintf(vb,sizeof vb,"%g",(double)res_vals[bi]); pause_apply("resolution",vb); } break;
+          case 4: { int ai=g_opt_aspect; if(ai<0)ai=0; if(ai>2)ai=2; ai=(ai+dir+3)%3; pause_apply("aspect",aspect_names[ai]); } break;
+          case 5: backend_toggle_fullscreen(); break;
+          case 6: page=1; sel=0; break;
+          case 7: case 8: {
+            kernel_state_resume_all();
+            state_trigger(sel==7? 0 : 1);
+            if(kernel_state_park_all(3000)){ closed_running=1; goto done; }   /* timeout already resumed everyone */
+          } break;
+          case 9: LOG("pause: quit\n"); process_exit(0); break;
+        }
+      } else {
+        if(sel<10){ cap_bit=k_pbind_bits[sel]; prev_lk=backend_last_key(); }
+        else if(sel==10){ arrows_stick=!arrows_stick; pause_apply("arrows_stick",arrows_stick? "1":"0"); }
+        else if(sel==11){ memset(g_pbinds,0,sizeof g_pbinds); pause_write_binds(); }
+        else { page=0; sel=6; }
+      }
+    }
+    plat_sleep_ns(8000000);
+  }
+done:
+  if(!closed_running) kernel_state_resume_all();
+  LOG("pause: menu closed\n");
+}
 
 /* ============================================================ present */
 static u32* g_frame; static int g_fw, g_fh; static PMutex g_flock;
@@ -387,7 +576,7 @@ void vi_show_addr(u64 a, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt){
   if(g_opt_fps || g_rec_active){ u64 per= g_opt_fps>=60 && g_opt_fps<=240? 1000000000ull/(u64)g_opt_fps : 16666667ull;
     if(g_opt_fps>=10 && g_opt_fps<60 && g_opt_fps!=30){ static int said; if(!said){ said=1; WARN("fps_limit=%d would run the game at %d%% speed (one game step per image): using 60\n",g_opt_fps,g_opt_fps*100/60); } }
     u64 now=plat_ns(); u64 next=g_last_present+per;
-    if(g_last_present && now<next) plat_sleep_ns((i64)(next-now));
+    if(g_last_present && now<next) pace_sleep(next);
     now=plat_ns(); g_last_present= (g_last_present && now-g_last_present<2*per)? next : now; }
 }
 
@@ -485,6 +674,8 @@ int swr_main(int argc, char** argv){
   u64 next=plat_ns(); int tick=0;
   while(!g_quit){
     video_poll(); hid_update(); vsync_tick_vt();
+    { static int pt; if(!pt && getenv("SWR_PAUSE_TEST") && guest_ns()>8000000000ull){ pt=1; g_pause_req=1; } }
+    if(g_pause_req){ g_pause_req=0; pause_menu(); }
 #if defined(SWR_RECORD_AUDIO)
     {extern void rec_watchdog(void); rec_watchdog(); }
 #endif
@@ -508,7 +699,7 @@ int swr_main(int argc, char** argv){
       /* the first dump after 6 s: people close a frozen game before 15 */
       else if(++still==60*(dumps? 15 : 6) && dumps<4){ int sec= dumps? 15 : 6; dumps++; still=0; extern void kernel_dump_threads_stall(void);
         LOG("warning: %d s without a new image (frames=%d, GPU submits=%llu)\n",sec,g_frames,(unsigned long long)g_gpu_submits); kernel_dump_threads_stall(); } }
-    next+=16666667ull; u64 now=plat_ns(); if(next>now) plat_sleep_ns((i64)(next-now)); else if(now-next>100000000ull) next=now;
+    next+=16666667ull; u64 now=plat_ns(); if(next>now) pace_sleep(next); else if(now-next>100000000ull) next=now;
   }
   save_hints(); { extern void gpu_gl_rec_finish(void); gpu_gl_rec_finish(); } LOG("Exit.\n"); fflush(NULL);
 #if defined(_WIN32)

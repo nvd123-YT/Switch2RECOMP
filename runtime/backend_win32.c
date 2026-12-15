@@ -33,12 +33,14 @@ extern int g_opt_fps;
 static int g_ls_mode=0; static char g_ls_path[1024];
 
 static int g_arrows_stick;
+static int g_pause_vk=VK_ESCAPE; static int g_last_key;
 static struct { int vk, bit; } g_remap[16]; static int g_nremap;
 static struct { int vk, bit; } g_bind[24]; static int g_nbind; static u64 g_bind_mask; /* vk=-1: None:<bit> */
 static int vk_by_name(const char* n);
 
 void backend_ini(const char* k, const char* v){
   if(!strcmp(k,"arrows_stick")) g_arrows_stick=atoi(v);
+  else if(!strcmp(k,"pause_key")){ int vk=vk_by_name(v); if(vk>=0) g_pause_vk=vk; }
   else if(!strcmp(k,"keys")){ g_nbind=0; g_bind_mask=0; const char* p=v;
     while(*p && g_nbind<24){ char nm[32]; int i=0; while(*p && *p!=':' && *p!=',' && i<31) nm[i++]=*p++; nm[i]=0;
       if(*p!=':') break; p++; int bit=atoi(p); while(*p && *p!=',') p++; if(*p==',') p++;
@@ -286,6 +288,21 @@ static u64 keymap(WPARAM k){
   for(int i=0;i<g_nbind;i++) if(g_bind[i].vk>=0 && (int)k==g_bind[i].vk) d|=1ull<<g_bind[i].bit;
   return d; }
 
+int backend_last_key(void){ return g_last_key; }
+void backend_toggle_fullscreen(void){ set_fullscreen(!g_fullscreen); }
+const char* backend_key_name(int vk){
+  static const struct { int vk; const char* n; } t[]={
+    {VK_SPACE,"Space"},{VK_RETURN,"Return"},{VK_TAB,"Tab"},{VK_CAPITAL,"CapsLock"},{VK_BACK,"Backspace"},
+    {VK_ESCAPE,"Escape"},{VK_DELETE,"Delete"},{VK_HOME,"Home"},{VK_END,"End"},{VK_PRIOR,"PageUp"},{VK_NEXT,"PageDown"},
+    {VK_LEFT,"Left"},{VK_UP,"Up"},{VK_RIGHT,"Right"},{VK_DOWN,"Down"},
+    {VK_LSHIFT,"LShift"},{VK_RSHIFT,"RShift"},{VK_LCONTROL,"LCtrl"},{VK_RCONTROL,"RCtrl"},
+    {VK_LMENU,"LAlt"},{VK_RMENU,"RAlt"},{VK_SHIFT,"LShift"},{VK_CONTROL,"LCtrl"},{VK_MENU,"LAlt"},{0,NULL}};
+  static char bufs[4][16]; static int bi; char* b=bufs[bi++&3]; b[0]=0;
+  for(int i=0;t[i].n;i++) if(t[i].vk==vk){ snprintf(b,16,"%s",t[i].n); return b; }
+  if((vk>='A'&&vk<='Z')||(vk>='0'&&vk<='9')){ b[0]=(char)vk; b[1]=0; return b; }
+  if(vk>=VK_F1 && vk<=VK_F12){ snprintf(b,16,"F%d",vk-VK_F1+1); return b; }
+  return b; }
+
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l){
   switch(m){
   case WM_CLOSE: LOG("window: closed by the user or the system\n"); g_quit=1; return 0;
@@ -300,6 +317,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l){
     /* a held key auto repeats (bit 30), the one shot actions below only fire on the first press or holding F7
        would start and stop the recording every frame */
     if((l&(1<<30)) && (w==VK_ESCAPE||w==VK_F1||w==VK_F3||w==VK_F4||w==VK_F5||w==VK_F7||w==VK_F8||w==VK_F11)) return 0;
+    if(!((l&(1<<30)))) g_last_key=(int)w;
+    if(w==(WPARAM)g_pause_vk){ extern volatile int g_pause_req; g_pause_req=1; return 0; }
     if(w==VK_ESCAPE){ g_quit=1; return 0; }
     if(w==VK_F11){ set_fullscreen(!g_fullscreen); return 0; }
     if(w==VK_F1){ show_controls(); return 0; }
