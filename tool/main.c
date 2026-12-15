@@ -1353,8 +1353,12 @@ static const char *const k_on_off[] = { "1", "0" };
 static const char *const n_on_off[] = { "On", "Off" };
 static const char *const k_docked[] = { "0", "1" };
 static const char *const n_docked[] = { "Handheld (1280x720)", "TV (1920x1080)" };
-static const char *const k_res[] = { "0.5", "0.75", "1", "1.5", "2", "3", "4" };
-static const char *const n_res[] = { "x0.5", "x0.75", "x1 (native)", "x1.5", "x2", "x3", "x4" };
+static const char *const k_res[] = { "0.5", "0.75", "1", "1.5", "2", "3", "4", "6", "8" };
+static const char *const n_res[] = { "x0.5", "x0.75", "x1 (native)", "x1.5", "x2", "x3", "x4", "x6", "x8" };
+static const char *const k_aspect[] = { "keep", "fill", "stretch" };
+static const char *const n_aspect[] = { "Keep (letterboxed)", "Fill (cover, crops edges)", "Stretch" };
+static const char *const k_emu_saves[] = { "1", "eden", "ryujinx", "0" };
+static const char *const n_emu_saves[] = { "Auto (Eden, then Ryujinx)", "Eden", "Ryujinx", "Off" };
 static const char *const n_fps[] = { "60 FPS", "Unlimited" };
 static const char *const k_lang[] = { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14" };
 static const char *const n_lang[] = { "Japanese", "English (US)", "French", "German", "Italian", "Spanish", "Chinese", "Korean",
@@ -1386,8 +1390,14 @@ static const Row k_game_rows[] = {
     ROW("Shadows", "shadows", k_on_off, n_on_off, 0),
     ROW("Frame rate", "fps_limit", k_on_off, n_fps, 0),
     ROW("Frame generation", "lsfg", k_off_on, n_off_on, 0),
+    ROW("VSync", "forced_vsync", k_off_on, n_off_on, 0),
+    ROW("Aspect ratio", "aspect", k_aspect, n_aspect, 0),
     ROW("Language", "language", k_lang, n_lang, 1),
     ROW("Game memory", "memory_gb", k_memory, n_memory, 0),
+    ROW("Mods", "mods", k_on_off, n_on_off, 0),
+    ROW("Emulator mods (Ryujinx/Eden)", "emu_mods", k_on_off, n_on_off, 0),
+    ROW("Emulator saves (Ryujinx/Eden)", "emu_saves", k_emu_saves, n_emu_saves, 0),
+    ROW("Rewind snapshots", "rewind", k_on_off, n_on_off, 0),
 };
 
 static const Row k_settings_rows[] = {
@@ -1404,7 +1414,7 @@ static const Row k_settings_rows[] = {
 };
 
 static struct {
-    Row rows[16];
+    Row rows[24];
     int nrows, sel, top, game, closing;  /* game < 0: the tool's settings */
     char header[200], ini[MAX_PATH];
     float t, sel_y, top_y, pop;

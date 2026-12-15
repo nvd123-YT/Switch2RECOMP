@@ -102,6 +102,190 @@ static void mods_apply_root(const char* root){
   for(int i=0;i<np;i++){ mod_walk(packs[i],0); free(packs[i]); }
   free(packs); }
 
+/* ============================================================ Ryujinx / Eden interop
+   players who also run the emulators keep saves and RomFS mods there; borrow both:
+   - mods (emu_mods=1): Ryujinx <data>/mods/contents/<title id>/<mod>/romfs (and the sdcard
+     atmosphere/contents twin), Eden <data>/load/<title id>/<mod>/romfs, applied as the lowest
+     priority mod packs, so mods/ next to the game still wins
+   - saves (emu_saves): for an account save, when our own save folder has no save yet, use the
+     emulator's save folder for this title (Ryujinx: the title -> save id mapping in its
+     bis/system/save/.../imkvdb.arc index, then bis/user/save/<save id>/0; Eden: save/<uid>/<title id>/...),
+     so progress carries over both ways. emu_saves=0 turns it off, eden/ryujinx force one of them.
+     our own non-empty save always wins. */
+#if defined(_WIN32)
+#define emu_strcasecmp _stricmp
+#else
+#include <strings.h>
+#define emu_strcasecmp strcasecmp
+#endif
+int g_opt_emu_mods=1;
+char g_emu_saves[32]="1";
+void fs_ini(const char* k, const char* v){
+  if(!strcmp(k,"emu_mods")) g_opt_emu_mods=atoi(v);
+  else if(!strcmp(k,"emu_saves")) snprintf(g_emu_saves,sizeof g_emu_saves,"%s",v); }
+
+/* emulator data roots (eden: Eden, else Ryujinx): every place the user might keep it */
+static int emu_bases(int eden, char out[][1100], int max){
+  int n=0; char home[1000]={0};
+#if defined(_WIN32)
+  if(getenv("APPDATA")) snprintf(home,sizeof home,"%s",getenv("APPDATA"));
+  else if(getenv("USERPROFILE")) snprintf(home,sizeof home,"%s/AppData/Roaming",getenv("USERPROFILE"));
+  if(home[0] && n<max) snprintf(out[n++],1100,"%s/%s",home, eden? "Eden" : "Ryujinx");
+#else
+  const char* h=getenv("HOME"); if(!h || !h[0]) return 0; snprintf(home,sizeof home,"%s",h);
+#if defined(__APPLE__)
+  if(n<max) snprintf(out[n++],1100,"%s/Library/Application Support/%s",home, eden? "eden" : "Ryujinx");
+  if(eden && n<max) snprintf(out[n++],1100,"%s/Library/Application Support/Eden",home);
+#else
+  if(eden){
+    if(n<max) snprintf(out[n++],1100,"%s/.local/share/eden",home);
+    if(n<max) snprintf(out[n++],1100,"%s/.config/eden",home);
+    if(n<max) snprintf(out[n++],1100,"%s/.var/app/dev.eden.Eden/data/eden",home);
+  } else {
+    if(n<max) snprintf(out[n++],1100,"%s/.config/Ryujinx",home);
+    if(n<max) snprintf(out[n++],1100,"%s/.var/app/org.ryujinx.Ryujinx/config/Ryujinx",home);
+  }
+#endif
+#endif
+#if !defined(_WIN32)
+  /* macOS filesystems are case-insensitive by default, so ".../eden" and ".../Eden" can be one folder */
+  for(int i=0;i<n;i++) for(int j=i+1;j<n;j++){
+    char ri[1200], rj[1200];
+    if(realpath(out[i],ri) && realpath(out[j],rj) && !strcmp(ri,rj)){
+      memmove(out[j],out[j+1],(size_t)(n-j-1)*1100); n--; j--; } }
+#endif
+  return n; }
+
+static char** emu_subdirs(const char* path, int* n_out){
+  *n_out=0; PDir d; if(plat_dir_open(&d,path)) return NULL;
+  char** subs=NULL; int n=0, cap=0;
+  while(plat_dir_next(&d)) if(d.is_dir){ if(n==cap){ cap=cap?cap*2:16; subs=realloc(subs,sizeof(char*)*cap); } subs[n++]=strdup(d.name); }
+  plat_dir_close(&d); qsort(subs,n,sizeof(char*),cmpname); *n_out=n; return subs; }
+static void emu_free_subdirs(char** subs, int n){ for(int i=0;i<n;i++) free(subs[i]); free(subs); }
+
+/* <parent>/<this title id>/ (any case) into out; also yields the actual entry name */
+static int emu_title_dir(const char* parent, char* out, size_t cap, char* tidname, size_t tidcap){
+  char tid[24]; snprintf(tid,sizeof tid,"%016llx",(unsigned long long)g_title_id);
+  int ns; char** subs=emu_subdirs(parent,&ns); int found=0;
+  for(int i=0;i<ns && !found;i++) if(!emu_strcasecmp(subs[i],tid)){ snprintf(out,cap,"%s/%s",parent,subs[i]); if(tidname) snprintf(tidname,tidcap,"%s",subs[i]); found=1; }
+  emu_free_subdirs(subs,ns); return found; }
+
+static void emu_mod_try(const char* m){
+  char p[1500], inner[1400], ac[1500];
+  snprintf(p,sizeof p,"%s/romfs",m);
+  if(plat_is_dir(p)){ LOG("emu mods: applying romfs mods from %s\n",p); mod_walk(p,0); return; }
+  snprintf(ac,sizeof ac,"%s/atmosphere/contents",m);
+  if(emu_title_dir(ac,inner,sizeof inner,NULL,0)){
+    snprintf(p,sizeof p,"%s/romfs",inner);
+    if(plat_is_dir(p)){ LOG("emu mods: applying romfs mods from %s\n",p); mod_walk(p,0); }
+  }
+}
+
+static void emu_mods_apply(void){
+  if(!g_opt_mods || !g_opt_emu_mods) return;
+  static char bases[4][1100]; char td[1200], tidn[32], p[1500], r1[1200], r2[1200];
+  for(int e=0;e<2;e++){
+    int nb=emu_bases(e,bases,4);
+    for(int i=0;i<nb;i++){
+      const char* roots[3]={NULL,NULL,NULL};
+      if(e){ snprintf(r1,sizeof r1,"%s/load",bases[i]); roots[0]=r1; }
+      else { snprintf(r1,sizeof r1,"%s/mods/contents",bases[i]); snprintf(r2,sizeof r2,"%s/sdcard/atmosphere/contents",bases[i]); roots[0]=r1; roots[1]=r2; }
+      for(int r=0;roots[r];r++){
+        if(!emu_title_dir(roots[r],td,sizeof td,tidn,sizeof tidn)) continue;
+        /* a pack directly in the title folder, or in any mod subfolder of it. a pack is either
+           <pack>/romfs (Ryujinx mods/contents and Eden load style) or a whole Switch mod tree
+           <pack>/atmosphere/contents/<title id>/romfs (what an extracted atmosphere mod looks like) */
+        emu_mod_try(td);
+        int ns; char** subs=emu_subdirs(td,&ns);
+        for(int s=0;s<ns;s++){
+          if(!strcmp(subs[s],"romfs")) continue;
+          snprintf(p,sizeof p,"%s/%s",td,subs[s]); emu_mod_try(p);
+        }
+        emu_free_subdirs(subs,ns);
+      }
+    }
+  }
+}
+
+static int dir_has_files(const char* path){
+  PDir d; if(plat_dir_open(&d,path)) return 0; int has=0;
+  while(plat_dir_next(&d)) if(!d.is_dir){ has=1; break; }
+  plat_dir_close(&d); return has; }
+
+/* the folder inside a title save folder that holds the files: Ryujinx nests them under 0/, Eden has them directly */
+static void emu_save_inner(const char* td, char* out, size_t cap){
+  char p[1400];
+  snprintf(p,sizeof p,"%s/0",td); if(plat_is_dir(p)){ snprintf(out,cap,"%s",p); return; }
+  if(dir_has_files(td)){ snprintf(out,cap,"%s",td); return; }
+  int ns; char** subs=emu_subdirs(td,&ns);
+  for(int i=0;i<ns;i++){ const char* s=subs[i]; int num=*s!=0;
+    for(const char* q=s;*q;q++) if(!isdigit((unsigned char)*q)) num=0;
+    if(num){ snprintf(out,cap,"%s/%s",td,s); emu_free_subdirs(subs,ns); return; } }
+  emu_free_subdirs(subs,ns);
+  snprintf(out,cap,"%s",td); }
+
+static u64 emu_le64(const u8* p){ u64 v; memcpy(&v,p,8); return v; }
+static u32 emu_le32(const u8* p){ u32 v; memcpy(&v,p,4); return v; }
+
+/* Ryujinx does not keep saves by title id: bis/user/save/<save id>/0/ holds the files and the
+   title -> save id mapping lives in the IMKV index at bis/system/save/8000000000000000/0/imkvdb.arc
+   (the format Eden's ryujinx_compat reads: 12-byte header, count at +8, then 0x8c-byte IMEN entries
+   with a 0x40 key (program id, user id, type, ...) and a 0x40 value (save id at +0)). parse it. */
+static int emu_ryujinx_save(const char* base, char* out, size_t cap){
+  char p[1400]; snprintf(p,sizeof p,"%s/bis/system/save/8000000000000000/0/imkvdb.arc",base);
+  FILE* f=fopen(p,"rb"); if(!f) return 0;
+  fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);
+  if(sz<12 || sz>16*1024*1024){ fclose(f); return 0; }
+  u8* d=malloc((size_t)sz); if(fread(d,1,(size_t)sz,f)!=(size_t)sz){ free(d); fclose(f); return 0; }
+  fclose(f);
+  int found=0;
+  if(!memcmp(d,"IMKV",4)){
+    u64 count=emu_le64(d+8)&0xFFFFFFFFull;
+    if(count<=100000 && 12+(i64)count*0x8c==sz){
+      u64 best_acct=0, best_any=0;
+      for(u64 i=0;i<count;i++){
+        const u8* e=d+12+i*0x8c;
+        if(memcmp(e,"IMEN",4)) continue;
+        if(emu_le32(e+4)!=0x40 || emu_le32(e+8)!=0x40) continue;
+        const u8* key=e+0x0c; const u8* val=e+0x4c;
+        if(emu_le64(key)!=g_title_id || key[0x21]!=0 || val[0x18]!=1 || val[0x19]!=0) continue;
+        u64 sid=emu_le64(val); if(!sid) continue;
+        int account= (emu_le64(key+8) || emu_le64(key+0x10));
+        if(account){ if(!best_acct || sid<best_acct) best_acct=sid; }
+        if(!best_any || sid<best_any) best_any=sid;
+      }
+      u64 sid= best_acct? best_acct : best_any;
+      if(sid){
+        snprintf(p,sizeof p,"%s/bis/user/save/%016llx/0",base,(unsigned long long)sid);
+        if(plat_is_dir(p)){ snprintf(out,cap,"%s",p); found=1; }
+      }
+    }
+  }
+  free(d); return found; }
+
+static int emu_save_find(char* out, size_t cap){
+  if(!strcmp(g_emu_saves,"0")) return 0;
+  int order[2]={1,0};   /* Eden first, then Ryujinx */
+  if(!emu_strcasecmp(g_emu_saves,"ryujinx")){ order[0]=0; order[1]=1; }
+  static char bases[4][1100]; char td[1200], sp[1200], up[1300];
+  for(int oi=0;oi<2;oi++){ int e=order[oi];
+    int nb=emu_bases(e,bases,4);
+    for(int i=0;i<nb;i++){
+      if(!e && emu_ryujinx_save(bases[i],out,cap)) return 1;
+      if(e){   /* Eden (yuzu-style): save/<user>/<title id>/... with the files in or under the title folder */
+        snprintf(sp,sizeof sp,"%s/save",bases[i]);
+        if(!plat_is_dir(sp)) continue;
+        int nu; char** uids=emu_subdirs(sp,&nu);
+        for(int u=0;u<nu;u++){
+          snprintf(up,sizeof up,"%s/%s",sp,uids[u]);
+          if(emu_title_dir(up,td,sizeof td,NULL,0)){ emu_save_inner(td,out,cap); emu_free_subdirs(uids,nu); return 1; }
+        }
+        emu_free_subdirs(uids,nu);
+      }
+    }
+  }
+  return 0; }
+
 static u32 rhash(u32 parent, const char* s){ u32 h=parent^123456789u; for(;*s;s++){ h=(h>>5)|(h<<27); h^=(u8)*s; } return h; }
 
 static u32 hcount(u32 n){ if(n<3) return 3; if(n<19) return n|1; u32 c=n; while(!(c%2)||!(c%3)||!(c%5)||!(c%7)||!(c%11)||!(c%13)||!(c%17)) c++; return c; }
@@ -112,6 +296,7 @@ static void romfs_build(const char* dir){
   add_dir("",0); dn[0].parent=0; g_romdir_len=strlen(dir);
   scan(dir,0);
   if(g_opt_mods){ char p[1200];
+    emu_mods_apply();   /* Ryujinx/Eden packs first (lowest priority), then our own mods/ folders */
     snprintf(p,sizeof p,"%smods",g_datadir); if(plat_is_dir(p)){ LOG("mods: applying packs from %s\n",p); mods_apply_root(p); }
     snprintf(p,sizeof p,"%smods",g_exedir); if(plat_is_dir(p)){ LOG("mods: applying packs from %s\n",p); mods_apply_root(p); } }
   /* table offsets */
@@ -431,6 +616,8 @@ static int fsp_disp(SvcObj* o, IpcCtx* c){
          so the first time an account or device save opens I start it from a copy of that folder */
       if((type==1 || type==3) && !plat_is_dir(p)){ char old[1200]; snprintf(old,sizeof old,"%ssave/system",g_datadir);
         if(plat_is_dir(old)){ LOG("fs: copying %s to %s (save folders are now separated by type)\n",old,p); copy_tree(old,p); } }
+      if(type==1 && !dir_has_files(p)){ char ep[1200];
+        if(emu_save_find(ep,sizeof ep)){ LOG("fs: using emulator save %s (emu_saves=%s; no local save in %s yet)\n",ep,g_emu_saves,p); snprintf(p,sizeof p,"%s",ep); } }
       out_obj(c,hostfs_new(p)); return 0; }
     case 22: case 23: case 25: case 26: case 27: case 28: case 32: case 33: case 34: case 35: case 36: case 37: return 0;
     case 60: case 61: case 62: out_obj(c,svcobj_new("ISaveDataInfoReader",savereader,0)); return 0;

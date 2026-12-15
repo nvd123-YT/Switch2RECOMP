@@ -206,6 +206,7 @@ static void ini_apply(const char* k, const char* v){
     else if(!strcmp(k,"aspect")){ extern int g_opt_aspect; g_opt_aspect= !strcmp(v,"fill")? 1 : !strcmp(v,"stretch")? 2 : (v[0]>='0' && v[0]<='9')? atoi(v) : 0; }
     else if(!strcmp(k,"heap_max_mb")){ extern u64 g_heap_max; g_heap_max=(u64)atoi(v)<<20; }
     { extern void state_ini(const char*, const char*); state_ini(k,v); }
+    { extern void fs_ini(const char*, const char*); fs_ini(k,v); }
     { extern void lsfg_ini(const char*, const char*); lsfg_ini(k,v); }
     backend_ini(k,v); }
 
@@ -287,6 +288,8 @@ static const IniOpt INI_STATE[]={
 
 static const IniOpt INI_MODS[]={
   {"mods","1","1 = apply loose RomFS mod packs from the mods/ folders next to the game and in its _data folder\n;   (each subfolder is one pack mirroring the romfs root, later packs win on the same path)"},
+  {"emu_mods","1","1 = also apply RomFS mods from your Ryujinx (mods/contents/<title id>/<mod>/romfs) and Eden\n;   (load/<title id>/<mod>/romfs) folders (lowest priority: the mods/ folders above still win)"},
+  {"emu_saves","1","Use an emulator's save for this game: 1 = if this game has no save yet, use your Eden/Ryujinx account\n;   save (the same files, progress carries over both ways; our own save wins once it has files),\n;   0 = always use the local save folder, eden/ryujinx to force that emulator"},
   {NULL,NULL,NULL}};
 
 static const IniOpt INI_DBG[]={
