@@ -12,6 +12,10 @@
    timeout aborts the capture instead of being half-saved */
 #include "rt.h"
 #include <setjmp.h>
+#if defined(__linux__) || defined(__APPLE__)
+#include <unistd.h>
+#include <sys/mman.h>   /* mincore */
+#endif
 
 extern void gpu_gl_state_quiesce(void);
 extern void gpu_gl_state_reset(void);
@@ -37,7 +41,26 @@ static void vec_u64(Vec* v, u64 x){ vec_put(v,&x,8); }
 static void vec_i32(Vec* v, i32 x){ vec_put(v,&x,4); }
 
 typedef struct { Vec* v; u32 nblocks; } CapCtx;
-static int page_nonzero(const u8* p){ static const u8 zero[4096]; return memcmp(p,zero,4096)!=0; }
+extern int g_identity_mem;
+static int page_nonzero(const u8* p){
+  static const u8 zero[4096];
+#if defined(__linux__) || defined(__APPLE__)
+  /* guest memory is one anonymous reservation: a page the guest never wrote was never faulted in and
+     reads as all-zero, so untouched host pages can be skipped without reading them. scanning every
+     reserved page instead cost seconds per capture on macOS (each read faults the page in). mincore
+     reports residency per host page (bit 0 set = resident, on Linux and macOS alike; Apple Silicon
+     host pages are 16K, so the answer is cached per host page). identity-mapped memory (Linux
+     vulkan renderer) can be file-backed, where a non-resident page may still have contents: scan it */
+  if(!g_identity_mem){
+    static const u8* hp_base; static int hp_resident; static size_t hp_ps;
+    if(!hp_ps){ long v=sysconf(_SC_PAGESIZE); hp_ps= v>0? (size_t)v : 4096; }
+    const u8* hp=(const u8*)((uintptr_t)p & ~(uintptr_t)(hp_ps-1));
+    if(hp!=hp_base){ char vec=0; hp_base=hp;
+      hp_resident= mincore(hp,hp_ps,&vec)!=0 ? 1 : (vec&1)!=0; }   /* query failed: scan it the safe way */
+    if(!hp_resident) return 0;
+  }
+#endif
+  return memcmp(p,zero,4096)!=0; }
 static void cap_block(u64 addr, u64 size, u32 state, u32 perm, void* arg){
   CapCtx* c=arg; Vec* v=c->v; c->nblocks++;
   vec_u64(v,addr); vec_u64(v,size); vec_u32(v,state); vec_u32(v,perm);
@@ -52,6 +75,7 @@ static void cap_block(u64 addr, u64 size, u32 state, u32 perm, void* arg){
 }
 
 static int state_capture_mem(void** out, size_t* outlen){
+  u64 cap_t0=plat_ns();
   if(kernel_state_park_all(3000)) return -1;
   gpu_gl_state_quiesce();
   Vec v={0};
@@ -74,6 +98,7 @@ static int state_capture_mem(void** out, size_t* outlen){
     vec_u32(&v,t->cpu.excl_size); vec_u32(&v,t->cpu.excl_on); }
   { CapCtx cc={&v,0}; mem_blocks_each(cap_block,&cc); memcpy(v.p+nblk_at,&cc.nblocks,4); }
   *out=v.p; *outlen=v.n;
+  { u64 ms=(plat_ns()-cap_t0)/1000000ull; if(ms>500) WARN("savestate: capture took %llu ms (the game was frozen that long)\n",(unsigned long long)ms); }
   kernel_state_resume_all();
   return 0;
 }
@@ -237,7 +262,8 @@ void state_tick(void){
     else if(now>=g_rw_next && !g_state_busy){
       void* buf=NULL; size_t len=0;
       if(!state_capture_mem(&buf,&len)) rw_push(buf,len);
-      g_rw_next=now+(u64)g_rewind_interval*1000000000ull; }
+      g_rw_next=plat_ns()+(u64)g_rewind_interval*1000000000ull;   /* from the END of the capture: scheduling
+        from its start re-fired ~1 s after a multi-second capture finished, so the game ran only in the gaps */ }
   }
 }
 
