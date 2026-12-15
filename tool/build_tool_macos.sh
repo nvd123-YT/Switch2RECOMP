@@ -13,4 +13,4 @@ LIBS="-L$PREFIX/lib -lSDL2_ttf -lSDL2_image -lSDL2"
 if command -v pkg-config >/dev/null 2>&1; then
   PC=$(pkg-config --cflags --libs sdl2 SDL2_ttf SDL2_image 2>/dev/null) && [ -n "$PC" ] && { CFLAGS=""; LIBS="$PC"; }
 fi
-cc -O2 -Wall -Wno-missing-braces main.c gfx.c music.c -o ${1:-../SwitchRecomp} $CFLAGS $LIBS -lm -Wl,-rpath,'@executable_path/../lib' -Wl,-rpath,'@executable_path/lib'
+cc -O2 -Wall -Wno-missing-braces main.c gfx.c music.c -o ${1:-../SwitchRecomp} $CFLAGS $LIBS -lm -Wl,-rpath,'@executable_path/../lib' -Wl,-rpath,'@executable_path/lib' -Wl,-headerpad_max_install_names

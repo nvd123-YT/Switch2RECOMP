@@ -365,7 +365,8 @@ def build_runtime(cc, out, target_win, backend, say, opt='2', mac=False):
         if backend == 'win32': cmd += ['-lmfplat', '-lmfreadwrite', '-lmfuuid', '-lole32']
     elif mac:
         # mach-o: no -ldl/-rdynamic, and weak undefined symbols (the optional static module link) need dynamic_lookup
-        cmd += ['-mmacosx-version-min=13.0', '-lpthread', '-lm', '-undefined', 'dynamic_lookup']
+        cmd += ['-mmacosx-version-min=13.0', '-lpthread', '-lm', '-undefined', 'dynamic_lookup',
+                '-Wl,-headerpad_max_install_names']   # so packaging can add rpaths later without relinking
         if backend == 'sdl2':
             sdl = sdl2_flags()
             if not sdl: raise SystemExit('SDL2 not found for the sdl2 backend: install it (brew install sdl2) or set SDL2_PREFIX.')

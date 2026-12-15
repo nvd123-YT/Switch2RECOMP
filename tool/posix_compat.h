@@ -144,9 +144,43 @@ static void px_open(const char *what, const char *dir)
     px_sh(cmd);
 }
 
-/* zenity, else kdialog. 0 if neither is there or the user cancelled */
+/* macOS: the native chooser via osascript. zenity/kdialog don't exist there, so without this the
+   Recompile tile (and every other picker) silently does nothing. the script goes to a temp file so
+   titles with quotes/apostrophes need no shell escaping beyond the AppleScript string itself */
+#if defined(__APPLE__)
+static int px_dialog_mac(char *out, size_t n, const char *title, int folder)
+{
+    char esc[700], script[900], tmp[] = "/tmp/swr-dialog.XXXXXX";
+    int e = 0;
+    for (const char *p = title; *p && e < 690; p++) {
+        if (*p == '\\' || *p == '"') esc[e++] = '\\';
+        esc[e++] = *p;
+    }
+    esc[e] = 0;
+    snprintf(script, sizeof script, "POSIX path of (choose %s with prompt \"%s\")\n", folder ? "folder" : "file", esc);
+    int fd = mkstemp(tmp);
+    if (fd < 0) return 0;
+    (void)!write(fd, script, strlen(script));
+    close(fd);
+    char cmd[300];
+    snprintf(cmd, sizeof cmd, "osascript %s 2>/dev/null", tmp);
+    FILE *p = popen(cmd, "r");
+    unlink(tmp);
+    if (!p) return 0;
+    out[0] = 0;
+    if (!fgets(out, (int)n, p)) out[0] = 0;
+    pclose(p);
+    out[strcspn(out, "\r\n")] = 0;
+    return out[0] != 0;
+}
+#endif
+
+/* zenity, else kdialog (macOS: osascript). 0 if neither is there or the user cancelled */
 static int px_dialog(char *out, size_t n, const char *title, int folder, const char *filter_zenity, const char *filter_kde)
 {
+#if defined(__APPLE__)
+    return px_dialog_mac(out, n, title, folder);
+#else
     char cmd[2048], t[600];
     px_quote(t, sizeof t, title);
     if (!system("command -v zenity >/dev/null 2>&1"))
@@ -164,6 +198,7 @@ static int px_dialog(char *out, size_t n, const char *title, int folder, const c
     pclose(p);
     out[strcspn(out, "\r\n")] = 0;
     return out[0] != 0;
+#endif
 }
 
 /* the recompiler runs as a child with its output on a pipe, in its own process group so cancel stops the compilers
