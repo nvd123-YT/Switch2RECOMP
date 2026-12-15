@@ -136,7 +136,7 @@ static f64 fma_raw64_(f64 a, f64 b, f64 c){
 #elif defined(__x86_64__)
 /* x86_64 (all compilers): same thing with the instruction spelled out. __builtin_cpu_supports goes
    through compiler-rt's __cpu_model, whose PC32 reloc lld rejects when linking a shared library
-   under zig cc (and the spelled-out check needs no libgcc cpu-init machinery either way) */
+   under zig cc (and the spelled-out check needs no libgcc cpu-init machinery either way).
    cpuid 1: FMA (ecx 12) and OSXSAVE (ecx 27), xgetbv: the OS keeps the AVX state */
 static int fma_ok_tcc_(void){ u32 a=1, b, c_=0, d;
   __asm__ __volatile__(".byte 0x0f,0xa2" : "+a"(a), "=b"(b), "+c"(c_), "=d"(d));
