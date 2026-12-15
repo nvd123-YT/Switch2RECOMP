@@ -12,6 +12,8 @@
    timeout aborts the capture instead of being half-saved */
 #include "rt.h"
 #include <setjmp.h>
+#include <sys/stat.h>
+#include <zlib.h>
 #if defined(__linux__) || defined(__APPLE__)
 #include <unistd.h>
 #include <sys/mman.h>   /* mincore */
@@ -47,7 +49,7 @@ extern int g_identity_mem;
 #else
 #define CAP_TLS __thread
 #endif
-static int page_nonzero(const u8* p){
+static int page_nonzero(const u8* p, int force){
   static const u8 zero[4096];
 #if defined(__linux__) || defined(__APPLE__)
   /* guest memory is one anonymous reservation: a page the guest never wrote was never faulted in and
@@ -56,7 +58,9 @@ static int page_nonzero(const u8* p){
      reports residency per host page (bit 0 set = resident, on Linux and macOS alike; Apple Silicon
      host pages are 16K, so the answer is cached per host page). identity-mapped memory (Linux
      vulkan renderer) can be file-backed, where a non-resident page may still have contents: scan it */
-  if(!g_identity_mem){
+  if(!force && !g_identity_mem){   /* force (module blocks): mincore can report an evicted-but-nonzero
+                                      page as non-resident under memory pressure; trusting it zeroed
+                                      code pages on restore (unsupported instruction 00000000) */
     static CAP_TLS const u8* hp_base; static CAP_TLS int hp_resident; static size_t hp_ps;   /* per scan worker */
     if(!hp_ps){ long v=sysconf(_SC_PAGESIZE); hp_ps= v>0? (size_t)v : 4096; }
     const u8* hp=(const u8*)((uintptr_t)p & ~(uintptr_t)(hp_ps-1));
@@ -69,9 +73,9 @@ static int page_nonzero(const u8* p){
 /* the scan is the expensive part of a capture (every resident page is memcmped) and every guest
    thread is parked meanwhile, so scan big blocks in parallel: detached plat_threads with a
    condvar handshake (worker sets done, main reads results, then releases it to free itself) */
-typedef struct { PMutex m; PCond cv; int done, release; const u8* base; u32 lo, hi; u32* idx; int n, cap; } ScanJob;
+typedef struct { PMutex m; PCond cv; int done, release; const u8* base; u32 lo, hi; u32* idx; int n, cap; int force; } ScanJob;
 static void scan_range(ScanJob* j){
-  for(u32 i=j->lo;i<j->hi;i++) if(page_nonzero(j->base+(u64)i*4096)){
+  for(u32 i=j->lo;i<j->hi;i++) if(page_nonzero(j->base+(u64)i*4096, j->force)){
     if(j->n>=j->cap){ j->cap=j->cap? j->cap*2 : 1024; j->idx=realloc(j->idx,sizeof(u32)*j->cap); } j->idx[j->n++]=i; } }
 static void scan_worker(void* p){
   ScanJob* j=p;
@@ -87,6 +91,7 @@ static void cap_block(u64 addr, u64 size, u32 state, u32 perm, void* arg){
   CapCtx* c=arg; Vec* v=c->v; c->nblocks++;
   vec_u64(v,addr); vec_u64(v,size); vec_u32(v,state); vec_u32(v,perm);
   u32 npages=(u32)(size>>12);
+  int force = (state==MS_CODE || state==MS_CODEDATA || state==MS_STATIC || state==MS_SHAREDCODE || state==MS_GENCODE || state==MS_CODEOUT);
   u32* idx=NULL; int nidx=0;
   int nw=0;
   if(npages>=8192){
@@ -97,7 +102,7 @@ static void cap_block(u64 addr, u64 size, u32 state, u32 perm, void* arg){
     u32 chunk=(npages+nw-1)/nw;
     for(int w=0;w<nw;w++){
       ScanJob* j=calloc(1,sizeof *j);
-      j->base=GP(addr); j->lo=w*chunk; j->hi= j->lo+chunk>npages? npages : j->lo+chunk;
+      j->base=GP(addr); j->lo=w*chunk; j->hi= j->lo+chunk>npages? npages : j->lo+chunk; j->force=force;
       pm_init(&j->m); pc_init(&j->cv);
       jobs[w]=j;
       if(w>0) spawned[w]= plat_thread(scan_worker,j,(size_t)1<<20)==0;
@@ -121,7 +126,7 @@ static void cap_block(u64 addr, u64 size, u32 state, u32 perm, void* arg){
     }
   } else {
     int capidx=0;
-    for(u32 i=0;i<npages;i++) if(page_nonzero(GP(addr+(u64)i*4096))){
+    for(u32 i=0;i<npages;i++) if(page_nonzero(GP(addr+(u64)i*4096), force)){
       if(nidx>=capidx){ capidx=capidx?capidx*2:1024; idx=realloc(idx,sizeof(u32)*capidx); } idx[nidx++]=i; }
   }
   vec_u32(v,(u32)nidx);
@@ -241,20 +246,83 @@ static int state_restore_mem(const void* buf, size_t len){
 }
 
 /* ---- slots, rewind ring, triggers ---- */
+/* disk states are zlib-wrapped ("SMSZ" + u64 raw length + deflate stream): a full
+   in-level capture is ~100 MB raw but compresses to a fraction of that. Plain
+   (legacy) files still load. Only the newest 3 slot files are kept on disk. */
+static long long state_file_mtime(const char* p){
+#if defined(_WIN32)
+  WIN32_FILE_ATTRIBUTE_DATA a;
+  if(!GetFileAttributesExA(p,GetFileExInfoStandard,&a)) return 0;
+  return ((long long)a.ftLastWriteTime.dwHighDateTime<<32)|(long long)a.ftLastWriteTime.dwLowDateTime;
+#else
+  struct stat st; return stat(p,&st)? 0 : (long long)st.st_mtime;
+#endif
+}
+static void prune_disk_states(void){
+  char dirp[1200];
+  snprintf(dirp,sizeof dirp,"%sstates",g_exedir);
+  PDir d; if(plat_dir_open(&d,dirp)) return;
+  struct { char name[64]; long long mt; } ents[256];
+  int n=0;
+  while(plat_dir_next(&d) && n<256){
+    if(strncmp(d.name,"slot",4) || !strstr(d.name,".state")) continue;
+    char p[1300]; snprintf(p,sizeof p,"%s/%s",dirp,d.name);
+    snprintf(ents[n].name,sizeof ents[n].name,"%s",d.name);
+    ents[n].mt=state_file_mtime(p);
+    n++;
+  }
+  plat_dir_close(&d);
+  for(int i=0;i<n;i++) for(int j=i+1;j<n;j++) if(ents[j].mt>ents[i].mt){
+    char tn[64]; memcpy(tn,ents[i].name,64); memcpy(ents[i].name,ents[j].name,64); memcpy(ents[j].name,tn,64);
+    long long tm=ents[i].mt; ents[i].mt=ents[j].mt; ents[j].mt=tm;
+  }
+  for(int i=3;i<n;i++){
+    char p[1300]; snprintf(p,sizeof p,"%s/%s",dirp,ents[i].name);
+    remove(p);
+  }
+}
 static int state_write_file(const char* path, const void* buf, size_t len){
   char tmp[1200]; snprintf(tmp,sizeof tmp,"%s.tmp",path);
   { char d[1200]; snprintf(d,sizeof d,"%sstates",g_exedir); plat_mkdir(d); }
-  FILE* f=fopen(tmp,"wb"); if(!f) return -1;
-  int ok= fwrite(buf,1,len,f)==len; fclose(f);
+  /* compress big states (level 1: fast, still several-fold smaller) */
+  const u8* out=(const u8*)buf; size_t outlen=len; u8* wrapped=NULL;
+  if(len>65536){
+    uLongf clen=compressBound(len);
+    u8* comp=malloc(clen);
+    if(comp && compress2(comp,&clen,(const Bytef*)buf,len,1)==Z_OK){
+      wrapped=malloc((size_t)clen+12);
+      if(wrapped){
+        memcpy(wrapped,"SMSZ",4); memcpy(wrapped+4,&len,8);
+        memcpy(wrapped+12,comp,clen);
+        out=wrapped; outlen=(size_t)clen+12;
+      }
+    }
+    free(comp);
+  }
+  FILE* f=fopen(tmp,"wb"); if(!f){ free(wrapped); return -1; }
+  int ok= fwrite(out,1,outlen,f)==outlen; fclose(f);
+  free(wrapped);
   if(!ok){ remove(tmp); return -1; }
-  remove(path); return rename(tmp,path)? -1 : 0;
+  remove(path);
+  if(rename(tmp,path)){ remove(tmp); return -1; }
+  prune_disk_states();
+  return 0;
 }
 static void* state_read_file(const char* path, size_t* len){
   FILE* f=fopen(path,"rb"); if(!f) return NULL;
   fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET);
   if(n<=0){ fclose(f); return NULL; }
   void* b=malloc((size_t)n); if(fread(b,1,(size_t)n,f)!=(size_t)n){ free(b); fclose(f); return NULL; }
-  fclose(f); *len=(size_t)n; return b;
+  fclose(f);
+  if((size_t)n>=12 && !memcmp(b,"SMSZ",4)){
+    u64 rawlen; memcpy(&rawlen,(u8*)b+4,8);
+    void* dst=malloc(rawlen? (size_t)rawlen:1);
+    if(!dst){ free(b); return NULL; }
+    uLongf dl=(uLongf)rawlen;
+    if(uncompress(dst,&dl,(const Bytef*)b+12,(uLong)n-12)!=Z_OK || dl!=rawlen){ free(dst); free(b); return NULL; }
+    free(b); *len=(size_t)rawlen; return dst;
+  }
+  *len=(size_t)n; return b;
 }
 static void slot_path(char* out, size_t cap, int slot){ snprintf(out,cap,"%sstates/slot%d.state",g_exedir,slot); }
 
