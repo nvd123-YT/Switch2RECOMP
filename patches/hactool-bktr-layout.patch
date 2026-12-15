@@ -1,0 +1,17 @@
+diff --git a/nca.c b/nca.c
+index 8a84366..f5c3fc5 100644
+--- a/nca.c
++++ b/nca.c
+@@ -1150,8 +1150,10 @@ void nca_process_bktr_section(nca_section_ctx_t *ctx) {
+     if (sb->relocation_header.magic == MAGIC_BKTR && sb->subsection_header.magic == MAGIC_BKTR) {
+         if (sb->relocation_header.offset + sb->relocation_header.size != sb->subsection_header.offset ||
+             sb->subsection_header.offset + sb->subsection_header.size != ctx->size) {
+-            fprintf(stderr, "Invalid BKTR layout!\n");
+-            exit(EXIT_FAILURE);
++            /* newer BKTR variants (SDK 18+) rearrange/pad these blocks; the offsets below are
++               read from the superblock itself, so warn and carry on instead of refusing */
++            fprintf(stderr, "Warning: BKTR layout differs from the classic one (reloc@%u+%u sub@%u+%u size=%u), continuing\n",
++                sb->relocation_header.offset, sb->relocation_header.size, sb->subsection_header.offset, sb->subsection_header.size, ctx->size);
+         }
+         /* Allocate space for an extra (fake) relocation entry, to simplify our logic. */
+         void *relocs = calloc(1, sb->relocation_header.size + (0x3FF0 / sizeof(uint64_t)) * sizeof(bktr_relocation_entry_t));
