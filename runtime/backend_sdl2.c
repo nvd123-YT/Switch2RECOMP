@@ -20,9 +20,12 @@ extern int g_opt_fps;
 /* extra ini remaps, for games whose PC controls differ from the generic map below (ReMeat ships
    arrows_stick=1 and keymap=LShift:9 so Meat Boy's arrows move him and left shift is his run/R-button):
    arrows_stick=1 also drives the left stick from the arrow keys (menus keep the d-pad bits),
-   keymap=Name:bit,Name:bit... adds a key on a HidNpadButton bit (8=ZL, 9=ZR, 0=A, 1=B, 2=X, 3=Y) */
+   keymap=Name:bit,Name:bit... adds a key on a HidNpadButton bit (8=ZL, 9=ZR, 0=A, 1=B, 2=X, 3=Y),
+   keys=Name:bit,... is a full override: a bit listed there loses its default keys and only the listed
+   ones count (None:bit unbinds it). Names are SDL scancode names ("Space", "LShift", "A", "Return", ...) */
 static int g_arrows_stick;
 static struct { int sc, bit; } g_remap[16]; static int g_nremap;
+static struct { int sc, bit; } g_bind[24]; static int g_nbind; static u64 g_bind_mask; /* sc=-1: None:<bit> */
 static int scan_by_name(const char* n){
   static const struct { const char* n; int sc; } t[]={
     {"LShift",SDL_SCANCODE_LSHIFT},{"RShift",SDL_SCANCODE_RSHIFT},{"LCtrl",SDL_SCANCODE_LCTRL},{"RCtrl",SDL_SCANCODE_RCTRL},
@@ -30,10 +33,19 @@ static int scan_by_name(const char* n){
     {"Tab",SDL_SCANCODE_TAB},{"CapsLock",SDL_SCANCODE_CAPSLOCK},{"Up",SDL_SCANCODE_UP},{"Down",SDL_SCANCODE_DOWN},
     {"Left",SDL_SCANCODE_LEFT},{"Right",SDL_SCANCODE_RIGHT},{NULL,0}};
   for(int i=0;t[i].n;i++) if(!strcasecmp(n,t[i].n)) return t[i].sc;
+  { int sc=SDL_GetScancodeFromName(n); if(sc>0) return sc; }
   return -1; }
 
 void backend_ini(const char* k, const char* v){
   if(!strcmp(k,"arrows_stick")) g_arrows_stick=atoi(v);
+  else if(!strcmp(k,"keys")){ g_nbind=0; g_bind_mask=0; const char* p=v;
+    while(*p && g_nbind<24){ char nm[32]; int i=0; while(*p && *p!=':' && *p!=',' && i<31) nm[i++]=*p++; nm[i]=0;
+      if(*p!=':') break; p++; int bit=atoi(p); while(*p && *p!=',') p++; if(*p==',') p++;
+      if(bit<0 || bit>15) continue;
+      int sc= !strcasecmp(nm,"None")? -1 : scan_by_name(nm);
+      if(sc==-1 && strcasecmp(nm,"None")) continue;
+      g_bind[g_nbind].sc=sc; g_bind[g_nbind].bit=bit; g_nbind++; g_bind_mask|=1ull<<bit; }
+    if(g_nbind) LOG("controls: keyboard override from keys= (%d bindings)\n",g_nbind); }
   else if(!strcmp(k,"keymap")){ g_nremap=0; const char* p=v;
     while(*p && g_nremap<16){ char nm[32]; int i=0; while(*p && *p!=':' && *p!=',' && i<31) nm[i++]=*p++; nm[i]=0;
       if(*p!=':') break; p++; int bit=atoi(p); while(*p && *p!=',') p++; if(*p==',') p++;
@@ -156,6 +168,8 @@ static u64 keymap_down(const Uint8* ks){
   K(SDL_SCANCODE_BACKSPACE,11);                           /* - */
   K(SDL_SCANCODE_LEFT,12); K(SDL_SCANCODE_UP,13); K(SDL_SCANCODE_RIGHT,14); K(SDL_SCANCODE_DOWN,15);
   if(g_arrows_stick){ K(SDL_SCANCODE_LEFT,40); K(SDL_SCANCODE_UP,41); K(SDL_SCANCODE_RIGHT,42); K(SDL_SCANCODE_DOWN,43); }
+  b&= ~g_bind_mask;   /* keys= override: listed bits lose their defaults, then the listed keys apply */
+  for(int i=0;i<g_nbind;i++) if(g_bind[i].sc>=0 && ks[g_bind[i].sc]) b|=1ull<<g_bind[i].bit;
   for(int i=0;i<g_nremap;i++) if(ks[g_remap[i].sc]) b|=1ull<<g_remap[i].bit;
   K(SDL_SCANCODE_A,40); K(SDL_SCANCODE_W,41); K(SDL_SCANCODE_D,42); K(SDL_SCANCODE_S,43);
   K(SDL_SCANCODE_J,44); K(SDL_SCANCODE_I,45); K(SDL_SCANCODE_L,46); K(SDL_SCANCODE_K,47);

@@ -25,16 +25,30 @@ extern int g_opt_fps;
 /* ini remaps like the SDL2 backend's (arrows_stick=1, keymap=LShift:9 for ReMeat) */
 static int g_arrows_stick;
 static struct { unsigned long ks; int bit; } g_remap[16]; static int g_nremap;
+static struct { unsigned long ks; int bit; } g_bind[24]; static int g_nbind; static u64 g_bind_mask; /* ks=0: None:<bit> */
 static unsigned long ks_by_name(const char* n){
   static const struct { const char* n; unsigned long ks; } t[]={
     {"LShift",XK_Shift_L},{"RShift",XK_Shift_R},{"LCtrl",XK_Control_L},{"RCtrl",XK_Control_R},
     {"LAlt",XK_Alt_L},{"RAlt",XK_Alt_R},{"Space",XK_space},{"Return",XK_Return},{"Tab",XK_Tab},
-    {"CapsLock",XK_Caps_Lock},{"Up",XK_Up},{"Down",XK_Down},{"Left",XK_Left},{"Right",XK_Right},{NULL,0}};
+    {"CapsLock",XK_Caps_Lock},{"Up",XK_Up},{"Down",XK_Down},{"Left",XK_Left},{"Right",XK_Right},
+    {"Backspace",XK_BackSpace},{"Escape",XK_Escape},{"Delete",XK_Delete},{"Home",XK_Home},{"End",XK_End},
+    {"PageUp",XK_Prior},{"PageDown",XK_Next},{NULL,0}};
   for(int i=0;t[i].n;i++) if(!strcasecmp(n,t[i].n)) return t[i].ks;
+  if(n[0] && !n[1]){ int c=tolower((unsigned char)n[0]); if((c>='a'&&c<='z')||(c>='0'&&c<='9')) return (unsigned long)c; }
+  if(n[0]=='F' && n[1]>='1' && n[1]<='9' && !n[2]) return XK_F1+(n[1]-'1');
+  if(n[0]=='F' && n[1]=='1' && n[2]>='0' && n[2]<='2' && !n[3]) return XK_F1+9+(n[2]-'0');
   return 0; }
 
 void backend_ini(const char* k, const char* v){
   if(!strcmp(k,"arrows_stick")) g_arrows_stick=atoi(v);
+  else if(!strcmp(k,"keys")){ g_nbind=0; g_bind_mask=0; const char* p=v;
+    while(*p && g_nbind<24){ char nm[32]; int i=0; while(*p && *p!=':' && *p!=',' && i<31) nm[i++]=*p++; nm[i]=0;
+      if(*p!=':') break; p++; int bit=atoi(p); while(*p && *p!=',') p++; if(*p==',') p++;
+      if(bit<0 || bit>15) continue;
+      unsigned long ks= !strcasecmp(nm,"None")? 0 : ks_by_name(nm);
+      if(!ks && strcasecmp(nm,"None")) continue;
+      g_bind[g_nbind].ks=ks; g_bind[g_nbind].bit=bit; g_nbind++; g_bind_mask|=1ull<<bit; }
+    if(g_nbind) LOG("controls: keyboard override from keys= (%d bindings)\n",g_nbind); }
   else if(!strcmp(k,"keymap")){ g_nremap=0; const char* p=v;
     while(*p && g_nremap<16){ char nm[32]; int i=0; while(*p && *p!=':' && *p!=',' && i<31) nm[i++]=*p++; nm[i]=0;
       if(*p!=':') break; p++; int bit=atoi(p); while(*p && *p!=',') p++; if(*p==',') p++;
@@ -199,15 +213,18 @@ void video_present_rgba(const u32* px, int w, int h, int stride){ extern void gp
 /* keys -> HidNpadButton bits, the same layout as on Windows */
 static u64 keymap(KeySym k){
   for(int i=0;i<g_nremap;i++) if(k==g_remap[i].ks) return 1ull<<g_remap[i].bit;
-  switch(k){ case XK_x: case XK_space: return 1ull<<0; /* A */ case XK_z: return 1ull<<1; /* B */ case XK_c: return 1ull<<2; /* X */ case XK_v: return 1ull<<3; /* Y */
-    case XK_q: return 1ull<<6; /* L */ case XK_e: return 1ull<<7; /* R */ case XK_1: return 1ull<<8; /* ZL */ case XK_3: return 1ull<<9; /* ZR */
-    case XK_Return: case XK_KP_Enter: return 1ull<<10; /* + */ case XK_BackSpace: return 1ull<<11; /* - */
-    case XK_Left: return (1ull<<12)|(g_arrows_stick? 1ull<<40 : 0); case XK_Up: return (1ull<<13)|(g_arrows_stick? 1ull<<41 : 0);
-    case XK_Right: return (1ull<<14)|(g_arrows_stick? 1ull<<42 : 0); case XK_Down: return (1ull<<15)|(g_arrows_stick? 1ull<<43 : 0);
+  u64 d=0;
+  switch(k){ case XK_x: case XK_space: d=1ull<<0; break; /* A */ case XK_z: d=1ull<<1; break; /* B */ case XK_c: d=1ull<<2; break; /* X */ case XK_v: d=1ull<<3; break; /* Y */
+    case XK_q: d=1ull<<6; break; /* L */ case XK_e: d=1ull<<7; break; /* R */ case XK_1: d=1ull<<8; break; /* ZL */ case XK_3: d=1ull<<9; break; /* ZR */
+    case XK_Return: case XK_KP_Enter: d=1ull<<10; break; /* + */ case XK_BackSpace: d=1ull<<11; break; /* - */
+    case XK_Left: d=(1ull<<12)|(g_arrows_stick? 1ull<<40 : 0); break; case XK_Up: d=(1ull<<13)|(g_arrows_stick? 1ull<<41 : 0); break;
+    case XK_Right: d=(1ull<<14)|(g_arrows_stick? 1ull<<42 : 0); break; case XK_Down: d=(1ull<<15)|(g_arrows_stick? 1ull<<43 : 0); break;
     /* stick keys, turned into axes later */
-    case XK_a: return 1ull<<40; case XK_w: return 1ull<<41; case XK_d: return 1ull<<42; case XK_s: return 1ull<<43;
-    case XK_j: return 1ull<<44; case XK_i: return 1ull<<45; case XK_l: return 1ull<<46; case XK_k: return 1ull<<47; }
-  return 0; }
+    case XK_a: d=1ull<<40; break; case XK_w: d=1ull<<41; break; case XK_d: d=1ull<<42; break; case XK_s: d=1ull<<43; break;
+    case XK_j: d=1ull<<44; break; case XK_i: d=1ull<<45; break; case XK_l: d=1ull<<46; break; case XK_k: d=1ull<<47; break; }
+  d&= ~g_bind_mask;   /* keys= override: listed bits lose their defaults, then the listed keys apply */
+  for(int i=0;i<g_nbind;i++) if(g_bind[i].ks && k==g_bind[i].ks) d|=1ull<<g_bind[i].bit;
+  return d; }
 
 /* one-shot keys act on the first press only, not on auto-repeat */
 static int key_once(KeySym k, int down){

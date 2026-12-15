@@ -34,10 +34,19 @@ static int g_ls_mode=0; static char g_ls_path[1024];
 
 static int g_arrows_stick;
 static struct { int vk, bit; } g_remap[16]; static int g_nremap;
+static struct { int vk, bit; } g_bind[24]; static int g_nbind; static u64 g_bind_mask; /* vk=-1: None:<bit> */
 static int vk_by_name(const char* n);
 
 void backend_ini(const char* k, const char* v){
   if(!strcmp(k,"arrows_stick")) g_arrows_stick=atoi(v);
+  else if(!strcmp(k,"keys")){ g_nbind=0; g_bind_mask=0; const char* p=v;
+    while(*p && g_nbind<24){ char nm[32]; int i=0; while(*p && *p!=':' && *p!=',' && i<31) nm[i++]=*p++; nm[i]=0;
+      if(*p!=':') break; p++; int bit=atoi(p); while(*p && *p!=',') p++; if(*p==',') p++;
+      if(bit<0 || bit>15) continue;
+      int vk= !strcasecmp(nm,"None")? -1 : vk_by_name(nm);
+      if(vk==-1 && strcasecmp(nm,"None")) continue;
+      g_bind[g_nbind].vk=vk; g_bind[g_nbind].bit=bit; g_nbind++; g_bind_mask|=1ull<<bit; }
+    if(g_nbind) LOG("controls: keyboard override from keys= (%d bindings)\n",g_nbind); }
   else if(!strcmp(k,"keymap")){ g_nremap=0; const char* p=v;
     while(*p && g_nremap<16){ char nm[32]; int i=0; while(*p && *p!=':' && *p!=',' && i<31) nm[i++]=*p++; nm[i]=0;
       if(*p!=':') break; p++; int bit=atoi(p); while(*p && *p!=',') p++; if(*p==',') p++;
@@ -253,21 +262,29 @@ static int vk_by_name(const char* n){
   static const struct { const char* n; int vk; } t[]={
     {"LShift",VK_LSHIFT},{"RShift",VK_RSHIFT},{"LCtrl",VK_LCONTROL},{"RCtrl",VK_RCONTROL},
     {"LAlt",VK_LMENU},{"RAlt",VK_RMENU},{"Space",VK_SPACE},{"Return",VK_RETURN},{"Tab",VK_TAB},
-    {"CapsLock",VK_CAPITAL},{"Up",VK_UP},{"Down",VK_DOWN},{"Left",VK_LEFT},{"Right",VK_RIGHT},{NULL,0}};
+    {"CapsLock",VK_CAPITAL},{"Up",VK_UP},{"Down",VK_DOWN},{"Left",VK_LEFT},{"Right",VK_RIGHT},
+    {"Backspace",VK_BACK},{"Escape",VK_ESCAPE},{"Delete",VK_DELETE},{"Home",VK_HOME},{"End",VK_END},
+    {"PageUp",VK_PRIOR},{"PageDown",VK_NEXT},{NULL,0}};
   for(int i=0;t[i].n;i++) if(!strcasecmp(n,t[i].n)) return t[i].vk;
+  if(n[0] && !n[1]){ int c=toupper((unsigned char)n[0]); if((c>='A'&&c<='Z')||(c>='0'&&c<='9')) return c; }
+  if(n[0]=='F' && n[1]>='1' && n[1]<='9' && !n[2]) return VK_F1+(n[1]-'1');
+  if(n[0]=='F' && n[1]=='1' && n[2]>='0' && n[2]<='2' && !n[3]) return VK_F1+9+(n[2]-'0');
   return -1; }
 
 static u64 keymap(WPARAM k){
   for(int i=0;i<g_nremap;i++) if((int)k==g_remap[i].vk) return 1ull<<g_remap[i].bit;
-  switch(k){ case 'X': case VK_SPACE: return 1ull<<0; case 'Z': return 1ull<<1; case 'C': return 1ull<<2; case 'V': return 1ull<<3;
-    case 'Q': return 1ull<<6; case 'E': return 1ull<<7; case '1': return 1ull<<8; case '3': return 1ull<<9;
-    case VK_RETURN: return 1ull<<10; case VK_BACK: return 1ull<<11;
-    case VK_LEFT: return (1ull<<12)|(g_arrows_stick? 1ull<<40 : 0); case VK_UP: return (1ull<<13)|(g_arrows_stick? 1ull<<41 : 0);
-    case VK_RIGHT: return (1ull<<14)|(g_arrows_stick? 1ull<<42 : 0); case VK_DOWN: return (1ull<<15)|(g_arrows_stick? 1ull<<43 : 0);
+  u64 d=0;
+  switch(k){ case 'X': case VK_SPACE: d=1ull<<0; break; case 'Z': d=1ull<<1; break; case 'C': d=1ull<<2; break; case 'V': d=1ull<<3; break;
+    case 'Q': d=1ull<<6; break; case 'E': d=1ull<<7; break; case '1': d=1ull<<8; break; case '3': d=1ull<<9; break;
+    case VK_RETURN: d=1ull<<10; break; case VK_BACK: d=1ull<<11; break;
+    case VK_LEFT: d=(1ull<<12)|(g_arrows_stick? 1ull<<40 : 0); break; case VK_UP: d=(1ull<<13)|(g_arrows_stick? 1ull<<41 : 0); break;
+    case VK_RIGHT: d=(1ull<<14)|(g_arrows_stick? 1ull<<42 : 0); break; case VK_DOWN: d=(1ull<<15)|(g_arrows_stick? 1ull<<43 : 0); break;
     /* stick keys, turned into axes later */
-    case 'A': return 1ull<<40; case 'W': return 1ull<<41; case 'D': return 1ull<<42; case 'S': return 1ull<<43;
-    case 'J': return 1ull<<44; case 'I': return 1ull<<45; case 'L': return 1ull<<46; case 'K': return 1ull<<47; }
-  return 0; }
+    case 'A': d=1ull<<40; break; case 'W': d=1ull<<41; break; case 'D': d=1ull<<42; break; case 'S': d=1ull<<43; break;
+    case 'J': d=1ull<<44; break; case 'I': d=1ull<<45; break; case 'L': d=1ull<<46; break; case 'K': d=1ull<<47; break; }
+  d&= ~g_bind_mask;   /* keys= override: listed bits lose their defaults, then the listed keys apply */
+  for(int i=0;i<g_nbind;i++) if(g_bind[i].vk>=0 && (int)k==g_bind[i].vk) d|=1ull<<g_bind[i].bit;
+  return d; }
 
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l){
   switch(m){

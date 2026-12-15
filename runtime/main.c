@@ -235,6 +235,7 @@ static const IniOpt INI_DISPLAY[]={
 static const IniOpt INI_INPUT[]={
   {"arrows_stick","0","1 = the arrow keys also drive the left stick (the d-pad bits stay set for menus)"},
   {"keymap","","Extra keys on controller buttons, as Name:bit,... (8=ZL, 9=ZR, 0=A, 1=B, 2=X, 3=Y): ReMeat uses LShift:9"},
+  {"keys","","Full keyboard override as Name:bit,... (0=A, 1=B, 2=X, 3=Y, 6=L, 7=R, 8=ZL, 9=ZR, 10=+, 11=-;\n;   names are SDL scancode names like Space, LShift, J, Return. A bit listed here replaces its defaults,\n;   None:<bit> unbinds it. The launcher's Options page writes this for you; empty = the defaults above)"},
   {"mouse_right_stick","0","Right stick: 0 = IJKL, 1 = mouse (change with F1)"},
   {"mouse_sensitivity","1.00","Mouse sensitivity: F1 10%..500% goes from 5x to 1250x speed, on a curve so 100% stays close to before"},
   {"mouse_invert","0","Mouse inversion: 0 = normal, 1 = horizontal, 2 = vertical, 3 = both"},

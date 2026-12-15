@@ -68,6 +68,7 @@ typedef struct {
     /* mouse, in 1280x720 coordinates */
     float mx, my;
     int moved, click, rclick, back, wheel;
+    int key_sc; char key_name[24];   /* fresh key press this frame (controls binding capture) */
 } Input;
 
 static struct {
@@ -1335,7 +1336,7 @@ static void home_draw(const Input *in)
 #define LIST_W 1100
 #define LIST_ROWS 8         /* rows that fit above the bottom bar */
 
-enum { ACT_NONE, ACT_START, ACT_RECOMPILE, ACT_UPDATE, ACT_FOLDER, ACT_TOOL, ACT_ICON, ACT_ICON_RESET, ACT_GAMES_DIR, ACT_MUSIC };
+enum { ACT_NONE, ACT_START, ACT_RECOMPILE, ACT_UPDATE, ACT_FOLDER, ACT_TOOL, ACT_ICON, ACT_ICON_RESET, ACT_GAMES_DIR, ACT_MUSIC, ACT_BINDKEY, ACT_BINDRESET };
 
 typedef struct {
     const char *label;
@@ -1343,6 +1344,7 @@ typedef struct {
     const char *const *values;
     const char *const *names;
     int count, def, cur;
+    int aux;                /* ACT_BINDKEY: the HidNpadButton bit being bound */
     int action;
     char value_text[160];   /* actions show this on the right */
 } Row;
@@ -1373,8 +1375,9 @@ static const char *const k_theme[] = { "light", "dark" };
 static const char *const n_theme[] = { "Basic White", "Basic Black" };
 static const char *const n_clock[] = { "12-hour", "24-hour" };
 
-#define ROW(label, key, k, n, def) { label, key, k, n, (int)(sizeof(k) / sizeof(k[0])), def, def, ACT_NONE, "" }
-#define ACTION(label, act) { label, NULL, NULL, NULL, 0, 0, 0, act, "" }
+#define ROW(label, key, k, n, def) { label, key, k, n, (int)(sizeof(k) / sizeof(k[0])), def, def, 0, ACT_NONE, "" }
+#define ACTION(label, act) { label, NULL, NULL, NULL, 0, 0, 0, 0, act, "" }
+#define BINDROW(label, bit) { label, NULL, NULL, NULL, 0, 0, 0, bit, ACT_BINDKEY, "" }
 
 static const Row k_game_rows[] = {
     ACTION("Start", ACT_START),
@@ -1398,6 +1401,18 @@ static const Row k_game_rows[] = {
     ROW("Emulator mods (Ryujinx/Eden)", "emu_mods", k_on_off, n_on_off, 0),
     ROW("Emulator saves (Ryujinx/Eden)", "emu_saves", k_emu_saves, n_emu_saves, 0),
     ROW("Rewind snapshots", "rewind", k_on_off, n_on_off, 0),
+    ROW("Arrows as left stick", "arrows_stick", k_on_off, n_on_off, 1),
+    BINDROW("A button (bottom)", 0),
+    BINDROW("B button (right)", 1),
+    BINDROW("X button (top)", 2),
+    BINDROW("Y button (left)", 3),
+    BINDROW("L button", 6),
+    BINDROW("R button", 7),
+    BINDROW("ZL button", 8),
+    BINDROW("ZR button", 9),
+    BINDROW("+ button (Plus)", 10),
+    BINDROW("- button (Minus)", 11),
+    ACTION("Reset keyboard controls", ACT_BINDRESET),
 };
 
 static const Row k_settings_rows[] = {
@@ -1414,11 +1429,49 @@ static const Row k_settings_rows[] = {
 };
 
 static struct {
-    Row rows[24];
+    Row rows[40];
     int nrows, sel, top, game, closing;  /* game < 0: the tool's settings */
     char header[200], ini[MAX_PATH];
     float t, sel_y, top_y, pop;
+    int bind_bit;            /* >= 0 while a key press is being captured for this button bit */
+    char binds[16][24];      /* per-bit override from the ini keys= list ("" = default, "None" = unbound) */
 } L;
+
+/* the runtime's default keyboard bindings, shown for bits the ini has no override for */
+static const char *const k_bind_default[16] = {
+    [0] = "Space", [1] = "Z", [2] = "C", [3] = "V", [6] = "Q", [7] = "E",
+    [8] = "1", [9] = "3", [10] = "Return", [11] = "Backspace",
+};
+
+static void binds_write_ini(void)
+{
+    char buf[1024] = {0};
+    for (int i = 0; i < 16; i++) if (L.binds[i][0]) {
+        char ent[40]; snprintf(ent, sizeof ent, "%s%s:%d", buf[0] ? "," : "", L.binds[i], i);
+        strncat(buf, ent, sizeof buf - strlen(buf) - 1);
+    }
+    ini_set(L.ini, "keys", buf);
+}
+
+static void binds_load(void)
+{
+    memset(L.binds, 0, sizeof L.binds);
+    L.bind_bit = -1;
+    if (L.game < 0) return;
+    char v[1024];
+    if (!ini_get(L.ini, "keys", v, sizeof v)) return;
+    const char *p = v;
+    while (*p) {
+        char nm[24]; int i = 0;
+        while (*p && *p != ':' && *p != ',' && i < 23) nm[i++] = *p++;
+        nm[i] = 0;
+        if (*p != ':') break;
+        p++; int bit = atoi(p);
+        while (*p && *p != ',') p++;
+        if (*p == ',') p++;
+        if (bit >= 0 && bit < 16 && nm[0]) snprintf(L.binds[bit], sizeof L.binds[bit], "%s", nm);
+    }
+}
 
 static void list_refresh_values(void)
 {
@@ -1443,6 +1496,10 @@ static void list_refresh_values(void)
         } else if (r->action == ACT_TOOL) {
             if (!strcmp(r->label, "About")) snprintf(r->value_text, sizeof r->value_text, "SwitchRecomp by MZ Labs");
             else snprintf(r->value_text, sizeof r->value_text, "%s", app.version);
+        } else if (r->action == ACT_BINDKEY) {
+            const char *b = L.binds[r->aux];
+            snprintf(r->value_text, sizeof r->value_text, "%s", b[0] ? (!strcmp(b, "None") ? "None (unbound)" : b)
+                                                                    : k_bind_default[r->aux] ? k_bind_default[r->aux] : "-");
         }
     }
 }
@@ -1460,6 +1517,7 @@ static void open_page(const Row *rows, int n, int game, const char *header, cons
     L.top_y = 0;
     snprintf(L.header, sizeof L.header, "%s", header);
     snprintf(L.ini, sizeof L.ini, "%s", ini);
+    binds_load();
     for (int i = 0; i < n; i++) {
         Row *r = &L.rows[i];
         if (!r->key) continue;
@@ -1543,6 +1601,8 @@ static void list_action(Row *r)
         }
         break;
     }
+    case ACT_BINDKEY: L.bind_bit = r->aux; break;   /* list_update captures the next key press */
+    case ACT_BINDRESET: memset(L.binds, 0, sizeof L.binds); binds_write_ini(); break;
     case ACT_START: launch_game(g); break;
     case ACT_FOLDER: open_folder(g); break;
     case ACT_UPDATE:
@@ -1618,6 +1678,21 @@ static void list_update(Input *in, float dt)
         if (L.t > 0.16f) home_enter();
         return;
     }
+    if (L.bind_bit >= 0) {   /* waiting for a key to bind (Esc cancels, Backspace unbinds, click cancels) */
+        if (in->key_sc > 0) {
+            if (in->key_sc != SDL_SCANCODE_ESCAPE) {
+                if (in->key_sc == SDL_SCANCODE_BACKSPACE)
+                    snprintf(L.binds[L.bind_bit], sizeof L.binds[L.bind_bit], "None");
+                else
+                    snprintf(L.binds[L.bind_bit], sizeof L.binds[L.bind_bit], "%s", in->key_name[0] ? in->key_name : "None");
+                binds_write_ini();
+            }
+            L.bind_bit = -1;
+            list_refresh_values();
+            L.pop = 0;
+        } else if (in->click) L.bind_bit = -1;
+        return;
+    }
     if (in->moved || in->click || in->rclick) {
         float rel = in->my - LIST_Y + L.top_y * ROW_H;
         if (in->mx >= LIST_X && in->mx < LIST_X + LIST_W && in->my >= LIST_Y && in->my < 640 && rel >= 0) {
@@ -1665,7 +1740,9 @@ static void list_draw(const Input *in)
         if (y < LIST_Y - ROW_H || y > 640) continue;
         if (i > 0) gfx_rect(LIST_X, y, LIST_W, 1, with_alpha(th->dim, alpha));
         gfx_text(FONT_BODY, r->label, LIST_X + 24, y + 41, ALIGN_LEFT, text);
-        const char *v = r->action ? r->value_text : r->names[r->cur];
+        const char *v = (r->action == ACT_BINDKEY && L.bind_bit == r->aux && i == L.sel)
+            ? "Press a key... (Esc cancel, Backspace clear)"
+            : r->action ? r->value_text : r->names[r->cur];
         Color vc = r->action == ACT_TOOL ? th->text_dim : th->accent;
         gfx_text_fit(FONT_BODY, v, LIST_X + LIST_W - 24, y + 41, LIST_W / 2, ALIGN_RIGHT, with_alpha(vc, alpha));
     }
@@ -1751,6 +1828,17 @@ static void progress_draw(const Input *in)
 
 /* ------------------------------------------------------------------ input */
 
+/* mouse events arrive in window pixels, the UI works in the renderer's logical 1280x720:
+   without this conversion clicks land in the wrong place whenever the window is resized,
+   maximized or on a scaled (Retina) display */
+static void to_logical(int x, int y, float *ox, float *oy)
+{
+    float lx = (float)x, ly = (float)y;
+    SDL_Renderer *ren = gfx_renderer();
+    if (ren) SDL_RenderWindowToLogical(ren, x, y, &lx, &ly);
+    *ox = lx; *oy = ly;
+}
+
 static void read_input(Input *in, float dt, SDL_GameController **pad)
 {
     static float hold[4];
@@ -1764,10 +1852,9 @@ static void read_input(Input *in, float dt, SDL_GameController **pad)
     while (SDL_PollEvent(&e)) {
         switch (e.type) {
         case SDL_QUIT: app.quit = 1; break;
-        case SDL_MOUSEMOTION: in->mx = (float)e.motion.x; in->my = (float)e.motion.y; in->moved = 1; break;
+        case SDL_MOUSEMOTION: to_logical(e.motion.x, e.motion.y, &in->mx, &in->my); in->moved = 1; break;
         case SDL_MOUSEBUTTONDOWN:
-            in->mx = (float)e.button.x;
-            in->my = (float)e.button.y;
+            to_logical(e.button.x, e.button.y, &in->mx, &in->my);
             if (e.button.button == SDL_BUTTON_LEFT) in->click = 1;
             if (e.button.button == SDL_BUTTON_RIGHT) in->rclick = 1;
             if (e.button.button == SDL_BUTTON_X1) in->back = 1;
@@ -1775,7 +1862,12 @@ static void read_input(Input *in, float dt, SDL_GameController **pad)
         case SDL_MOUSEWHEEL: in->wheel += e.wheel.y; break;
         case SDL_KEYDOWN: {
             SDL_Keycode k = e.key.keysym.sym;
-            int dir = k == SDLK_LEFT ? 0 : k == SDLK_RIGHT ? 1 : k == SDLK_UP ? 2 : k == SDLK_DOWN ? 3 : -1;
+            if (!e.key.repeat) {
+                in->key_sc = e.key.keysym.scancode;
+                const char *sn = SDL_GetScancodeName(e.key.keysym.scancode);
+                snprintf(in->key_name, sizeof in->key_name, "%s", sn ? sn : "");
+            }
+            int dir = k == SDLK_LEFT || k == SDLK_a ? 0 : k == SDLK_RIGHT || k == SDLK_d ? 1 : k == SDLK_UP || k == SDLK_w ? 2 : k == SDLK_DOWN || k == SDLK_s ? 3 : -1;
             if (dir >= 0) { if (!e.key.repeat) down[dir] = 1; }
             else if (!e.key.repeat) {
                 if (k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_SPACE) in->a = 1;
@@ -1802,7 +1894,8 @@ static void read_input(Input *in, float dt, SDL_GameController **pad)
     }
     /* held directions repeat like the HOME menu */
     const Uint8 *ks = SDL_GetKeyboardState(NULL);
-    int now[4] = { ks[SDL_SCANCODE_LEFT], ks[SDL_SCANCODE_RIGHT], ks[SDL_SCANCODE_UP], ks[SDL_SCANCODE_DOWN] };
+    int now[4] = { ks[SDL_SCANCODE_LEFT] || ks[SDL_SCANCODE_A], ks[SDL_SCANCODE_RIGHT] || ks[SDL_SCANCODE_D],
+                   ks[SDL_SCANCODE_UP] || ks[SDL_SCANCODE_W], ks[SDL_SCANCODE_DOWN] || ks[SDL_SCANCODE_S] };
     if (*pad) {
         const int bt[4] = { SDL_CONTROLLER_BUTTON_DPAD_LEFT, SDL_CONTROLLER_BUTTON_DPAD_RIGHT, SDL_CONTROLLER_BUTTON_DPAD_UP, SDL_CONTROLLER_BUTTON_DPAD_DOWN };
         int ax = SDL_GameControllerGetAxis(*pad, SDL_CONTROLLER_AXIS_LEFTX), ay = SDL_GameControllerGetAxis(*pad, SDL_CONTROLLER_AXIS_LEFTY);
