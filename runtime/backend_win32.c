@@ -89,6 +89,22 @@ int video_has_gl(void){ return 1; }
 
 void win_fatal_box(const char* msg){ MessageBoxA(g_hwnd,msg,"SwitchRecomp",MB_OK|MB_ICONERROR); }
 
+/* plat_message (POSIX plat.c has the zenity/AppleScript version; Windows gets a MessageBox) */
+static void msg_thread(void* a){
+  char** parts=(char**)a;
+  MessageBoxA(g_hwnd,parts[0],"SwitchRecomp",MB_OK|MB_ICONINFORMATION);
+  free(parts[0]); free(parts);
+}
+void plat_message(const char* text, int error, int wait){
+  if(wait){ MessageBoxA(g_hwnd,text,"SwitchRecomp",MB_OK|(error? MB_ICONERROR:MB_ICONINFORMATION)); return; }
+  char** parts=(char**)malloc(16);
+  if(!parts) return;
+  parts[0]=(char*)malloc(strlen(text)+1);
+  if(!parts[0]){ free(parts); return; }
+  strcpy(parts[0],text);
+  plat_thread(msg_thread,parts,1u<<20);
+}
+
 int plat_ask_open_file(char* out, size_t n, const char* title){
   OPENFILENAMEA of;
   memset(&of, 0, sizeof of);

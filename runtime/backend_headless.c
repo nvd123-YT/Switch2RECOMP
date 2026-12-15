@@ -53,6 +53,7 @@ void win_fatal_box(const char* msg){ MessageBoxA(NULL,msg,"SwitchRecomp",MB_OK|M
 /* pause menu hooks: nothing to pause with in headless runs */
 #if defined(_WIN32)
 int plat_ask_open_file(char* out, size_t n, const char* title){ (void)out; (void)n; (void)title; return 0; }   /* POSIX plat.c provides it; Windows headless needs the stub */
+void plat_message(const char* text, int error, int wait){ (void)text; (void)error; (void)wait; }               /* likewise: win32 backend provides it */
 #endif
 int backend_last_key(void){ return 0; }
 const char* backend_key_name(int code){ (void)code; return ""; }
