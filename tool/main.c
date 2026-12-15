@@ -559,6 +559,7 @@ static struct {
     char phase[200];
     float progress, shown;
     char src[MAX_PATH], made[128];
+    int then_recompile; char then_src[MAX_PATH];   /* an extraction job chains into a recompile on success */
     char header[200];
     double t0;
 } J;
@@ -776,6 +777,79 @@ static int job_start(const char *src)
 #endif
 }
 
+static void recompile(const char *src);   /* below, used by the extraction chain */
+
+static int job_start_extract(const char *file, const char *keys, const char *tk, const char *outdir)
+{
+    char py[MAX_PATH], cmd[8192];
+    memset(&J.pending, 0, sizeof J.pending);
+    J.npending = 0;
+    J.nlines = 0;
+    J.progress = J.shown = 0;
+    J.finished = J.ok = J.cancelled = J.then_recompile = 0;
+    J.made[0] = 0;
+    snprintf(J.src, sizeof J.src, "%s", outdir);
+    const char *nm = strrchr(file, '\\');
+    if (!nm || (strrchr(file, '/') && strrchr(file, '/') > nm)) nm = strrchr(file, '/');
+    snprintf(J.header, sizeof J.header, "Extracting: %s", nm ? nm + 1 : file);
+    snprintf(J.phase, sizeof J.phase, "Extracting your dump (decrypting)... it can take a minute or two.");
+    J.t0 = app.now;
+    if (!find_python(py, sizeof py)) {
+        job_line("Python 3 was not found. Double-click Install.sh (needs internet) or install python3 with your package manager.");
+        J.finished = 1;
+        return 0;
+    }
+    char tkpart[MAX_PATH * 2] = "";
+#ifndef _WIN32
+    char qs[MAX_PATH * 2], qk[MAX_PATH * 2], qo[MAX_PATH * 2], qh[MAX_PATH * 2], qt[MAX_PATH * 2], sp[MAX_PATH];
+    snprintf(sp, sizeof sp, "%sscripts/setup.py", px(app.here));
+    px_quote(qh, sizeof qh, sp);
+    px_quote(qs, sizeof qs, px(file));
+    px_quote(qk, sizeof qk, px(keys));
+    px_quote(qo, sizeof qo, px(outdir));
+    if (tk[0]) { px_quote(qt, sizeof qt, px(tk)); snprintf(tkpart, sizeof tkpart, " --titlekeys=%s", qt); }
+    snprintf(cmd, sizeof cmd, "%s -u %s --game=%s --keys=%s%s --out-dir=%s", py, qh, qs, qk, tkpart, qo);
+    if (!px_spawn_pipe(cmd, px(app.here), &J.pid, &J.fd)) {
+        job_line("Could not start Python.");
+        J.finished = 1;
+        return 0;
+    }
+#else
+    char sp[MAX_PATH];
+    snprintf(sp, sizeof sp, "%sscripts\\setup.py", app.here);
+    if (tk[0]) snprintf(tkpart, sizeof tkpart, " --titlekeys=\"%s\"", tk);
+    snprintf(cmd, sizeof cmd, "%s -u \"%s\" --game=\"%s\" --keys=\"%s\"%s --out-dir=\"%s\"", py, sp, file, keys, tkpart, outdir);
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE rd, wr;
+    CreatePipe(&rd, &wr, &sa, 0);
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOA st;
+    memset(&st, 0, sizeof st);
+    st.cb = sizeof st;
+    st.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    st.hStdOutput = wr;
+    st.hStdError = wr;
+    st.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, app.here, &st, &pi)) {
+        CloseHandle(rd);
+        CloseHandle(wr);
+        job_line("Could not start Python.");
+        J.finished = 1;
+        return 0;
+    }
+    CloseHandle(wr);
+    CloseHandle(pi.hThread);
+    J.proc = pi.hProcess;
+    J.pipe = rd;
+#endif
+    J.then_recompile = 1;
+    snprintf(J.then_src, sizeof J.then_src, "%s", outdir);
+    J.running = 1;
+    J.reader = SDL_CreateThread(job_reader, "reader", NULL);
+    return 1;
+}
+
 static void job_poll(void)
 {
     if (!J.running) return;
@@ -826,6 +900,13 @@ static void job_poll(void)
 #endif
         J.running = 0;
         J.finished = 1;
+        if (J.then_recompile) {   /* extraction finished: chain straight into the recompile */
+            int ex_ok = code == 0 && !J.cancelled;
+            char src[MAX_PATH];
+            snprintf(src, sizeof src, "%s", J.then_src);
+            J.then_recompile = 0;
+            if (ex_ok) { recompile(src); return; }
+        }
         J.ok = code == 0 && !J.cancelled && J.made[0];
         if (J.ok) {
             snprintf(J.phase, sizeof J.phase, "Done. The game is in the games folder.");
@@ -1103,9 +1184,63 @@ static int outdated_games(void)
     return n;
 }
 
+static int ends_with_ci(const char *s, const char *suf)
+{
+    size_t a = strlen(s), b = strlen(suf);
+    return a >= b && !_stricmp(s + a - b, suf);
+}
+
+/* .nsp/.xci/.nup picked: ask for prod.keys, extract with the bundled setup.py into
+   games/<name>/, then chain into the normal recompile of that folder */
+static void extract_and_recompile(const char *file)
+{
+    char keys[MAX_PATH];
+    if (!pick_file(keys, "Pick your prod.keys (from your Switch)")) return;
+    char tk[MAX_PATH] = {0};
+    /* title.keys auto-detect: next to the dump, else Ryujinx's system folder */
+    snprintf(tk, sizeof tk, "%s", file);
+    char *sl = strrchr(tk, '/');
+    char *sb = strrchr(tk, '\\');
+    char *s = sl && sb ? (sl > sb ? sl : sb) : sl ? sl : sb;
+    if (s) { s[1] = 0; strncat(tk, "title.keys", sizeof tk - strlen(tk) - 1); }
+    if (!file_exists(tk)) {
+        tk[0] = 0;
+#if defined(_WIN32)
+        const char *a = getenv("APPDATA");
+        if (a) snprintf(tk, sizeof tk, "%s\\Ryujinx\\system\\title.keys", a);
+#elif defined(__APPLE__)
+        const char *h = getenv("HOME");
+        if (h) snprintf(tk, sizeof tk, "%s/Library/Application Support/Ryujinx/system/title.keys", h);
+#else
+        const char *h = getenv("HOME");
+        if (h) snprintf(tk, sizeof tk, "%s/.config/Ryujinx/system/title.keys", h);
+#endif
+        if (!file_exists(tk)) tk[0] = 0;
+    }
+    const char *nm = strrchr(file, '\\');
+    if (!nm || (strrchr(file, '/') && strrchr(file, '/') > nm)) nm = strrchr(file, '/');
+    nm = nm ? nm + 1 : file;
+    char name[MAX_PATH];
+    int ni = 0;
+    for (const char *p = nm; *p && p < nm + strlen(nm) - 4 && ni < (int)sizeof name - 1; p++)
+        name[ni++] = (isalnum((unsigned char)*p) || *p == '.' || *p == '_' || *p == '-') ? *p : '_';
+    name[ni] = 0;
+    if (!name[0]) snprintf(name, sizeof name, "game");
+    char outdir[MAX_PATH * 2];
+    snprintf(outdir, sizeof outdir, "%s%s", app.games_dir, name);
+    if (job_start_extract(file, keys, tk, outdir)) app.screen = SCREEN_PROGRESS;
+}
+
 static void activate_tile(void)
 {
     if (H.sel == 0) {
+        char file[MAX_PATH];
+        if (pick_file(file, "Pick your game dump (.nsp/.xci/.nup) - or Cancel to pick an extracted folder")) {
+            if (ends_with_ci(file, ".nsp") || ends_with_ci(file, ".xci") || ends_with_ci(file, ".nup")) {
+                extract_and_recompile(file);
+                return;
+            }
+        }
         char dir[MAX_PATH];
         if (pick_folder(dir, "Pick the game dump: the folder with exefs and romfs inside")) recompile(dir);
     } else

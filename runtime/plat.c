@@ -671,6 +671,27 @@ extern char** environ;
 static void reap(void* p){ int st; waitpid((pid_t)(size_t)p,&st,0); }
 
 void plat_message(const char* text, int error, int wait){
+#if defined(__APPLE__)
+  /* no zenity/kdialog and no DISPLAY on macOS: a native dialog via osascript, from a temp script
+     file so quotes/newlines in the text need no shell escaping (AppleScript string escapes only) */
+  static char esc[8192]; int e=0;
+  for(const char* p=text; *p && e<8100; p++){
+    if(*p=='\\'||*p=='"') esc[e++]='\\';
+    if(*p=='\n'){ esc[e++]='\\'; esc[e++]='n'; }
+    else esc[e++]=*p;
+  }
+  esc[e]=0;
+  char tmp[]="/tmp/swr-msg.XXXXXX"; int fd=mkstemp(tmp);
+  if(fd<0) return;
+  char script[8400];
+  snprintf(script,sizeof script,"display dialog \"%s\" with title \"SwitchRecomp\" buttons {\"OK\"} default button \"OK\"%s\n",
+           esc, error? " with icon stop" : "");
+  (void)!write(fd,script,strlen(script)); close(fd);
+  if(wait){ char cmd[300]; snprintf(cmd,sizeof cmd,"osascript %s >/dev/null 2>&1",tmp); int rc=system(cmd); (void)rc; unlink(tmp); }
+  else { pid_t pid; char* args[]={"osascript",tmp,NULL};
+         if(!posix_spawnp(&pid,"osascript",NULL,NULL,args,environ)) plat_thread(reap,(void*)(size_t)pid,1u<<20); }
+  return;
+#endif
   if(!getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY")) return;
   char* z[]={"zenity",error? "--error" : "--info","--no-markup","--no-wrap","--title=SwitchRecomp","--text",(char*)text,NULL};
   char* k[]={"kdialog","--title","SwitchRecomp",error? "--error" : "--msgbox",(char*)text,NULL};
