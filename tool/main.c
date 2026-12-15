@@ -454,6 +454,25 @@ static int update_game(Game *g)
     return 1;
 }
 
+static int pick_file_in(const char *dir, const char *title, char *out)
+{
+#ifndef _WIN32
+    return px_dialog_in(out, MAX_PATH, title, 0, "--file-filter='All files | *'", "'*|All files'", dir) > 0;
+#else
+    OPENFILENAMEA of;
+    memset(&of, 0, sizeof of);
+    out[0] = 0;
+    of.lStructSize = sizeof of;
+    of.lpstrFilter = "All files\0*.*\0";
+    of.lpstrFile = out;
+    of.nMaxFile = MAX_PATH;
+    of.lpstrTitle = title;
+    if (dir && dir[0]) of.lpstrInitialDir = dir;
+    of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    return GetOpenFileNameA(&of) && out[0];
+#endif
+}
+
 static int pick_file(char *out, const char *title)
 {
 #ifndef _WIN32
@@ -1231,18 +1250,64 @@ static void extract_and_recompile(const char *file)
     if (job_start_extract(file, keys, tk, outdir)) app.screen = SCREEN_PROGRESS;
 }
 
+/* .nsp/.xci/.nup files directly inside a folder (the usual ROMs folder layout) */
+static int scan_archives(const char *dir, char out[][MAX_PATH], int max)
+{
+    char d[MAX_PATH];
+    snprintf(d, sizeof d, "%s", dir);
+    size_t l = strlen(d);
+    while (l > 1 && (d[l - 1] == '/' || d[l - 1] == '\\')) d[--l] = 0;
+    int n = 0;
+    static const char *const exts[] = { "*.nsp", "*.xci", "*.nup" };
+    for (int e = 0; e < 3; e++) {
+        char pat[MAX_PATH * 2];
+        snprintf(pat, sizeof pat, "%s/%s", d, exts[e]);
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA(pat, &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && n < max)
+                snprintf(out[n++], MAX_PATH, "%s/%s", d, fd.cFileName);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    return n;
+}
+
+static int is_archive_file(const char *f)
+{
+    return ends_with_ci(f, ".nsp") || ends_with_ci(f, ".xci") || ends_with_ci(f, ".nup");
+}
+
 static void activate_tile(void)
 {
     if (H.sel == 0) {
         char file[MAX_PATH];
-        if (pick_file(file, "Pick your game dump (.nsp/.xci/.nup) - or Cancel to pick an extracted folder")) {
-            if (ends_with_ci(file, ".nsp") || ends_with_ci(file, ".xci") || ends_with_ci(file, ".nup")) {
+        if (pick_file(file, "Pick your game dump (.nsp/.xci/.nup) - or Cancel to pick a folder below")) {
+            if (is_archive_file(file)) {
                 extract_and_recompile(file);
                 return;
             }
         }
         char dir[MAX_PATH];
-        if (pick_folder(dir, "Pick the game dump: the folder with exefs and romfs inside")) recompile(dir);
+        if (pick_folder(dir, "Pick your ROMs folder (or an extracted dump folder)")) {
+            char d[MAX_PATH], ex[MAX_PATH + 16];
+            snprintf(d, sizeof d, "%s", dir);
+            size_t l = strlen(d);
+            while (l > 1 && (d[l - 1] == '/' || d[l - 1] == '\\')) d[--l] = 0;
+            snprintf(ex, sizeof ex, "%s/exefs", d);
+            if (file_exists(ex)) { recompile(dir); return; }   /* an extracted dump */
+            static char found[32][MAX_PATH];
+            int nf = scan_archives(dir, found, 32);
+            if (nf == 1) { extract_and_recompile(found[0]); return; }
+            if (nf > 1) {
+                if (pick_file_in(dir, "Pick your game dump (.nsp/.xci/.nup)", file) && is_archive_file(file))
+                    extract_and_recompile(file);
+                return;
+            }
+            dialog_open(DLG_INFO, "No game dump found in that folder.",
+                        "Pick a folder holding .nsp/.xci/.nup dumps (your ROMs folder), or an extracted dump (exefs/ + romfs/).", "OK", NULL);
+        }
     } else
         launch_game(&app.games[H.sel - 1]);
 }
@@ -1990,6 +2055,7 @@ static void read_input(Input *in, float dt, SDL_GameController **pad)
         case SDL_MOUSEMOTION: to_logical(e.motion.x, e.motion.y, &in->mx, &in->my); in->moved = 1; break;
         case SDL_MOUSEBUTTONDOWN:
             to_logical(e.button.x, e.button.y, &in->mx, &in->my);
+            if (getenv("SWR_INPUT_DEBUG")) fprintf(stderr, "input: mouse down raw %d,%d -> logical %.0f,%.0f button %d\n", e.button.x, e.button.y, in->mx, in->my, (int)e.button.button);
             if (e.button.button == SDL_BUTTON_LEFT) in->click = 1;
             if (e.button.button == SDL_BUTTON_RIGHT) in->rclick = 1;
             if (e.button.button == SDL_BUTTON_X1) in->back = 1;
@@ -1997,6 +2063,7 @@ static void read_input(Input *in, float dt, SDL_GameController **pad)
         case SDL_MOUSEWHEEL: in->wheel += e.wheel.y; break;
         case SDL_KEYDOWN: {
             SDL_Keycode k = e.key.keysym.sym;
+            if (getenv("SWR_INPUT_DEBUG") && !e.key.repeat) fprintf(stderr, "input: keydown sym %d scancode %d\n", (int)k, (int)e.key.keysym.scancode);
             if (!e.key.repeat) {
                 in->key_sc = e.key.keysym.scancode;
                 const char *sn = SDL_GetScancodeName(e.key.keysym.scancode);
@@ -2128,6 +2195,7 @@ int main(int argc, char **argv)
         return 1;
     }
     SDL_Window *win = SDL_CreateWindow("Switch2Recomp 0.4.1", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, SCREEN_W, SCREEN_H, SDL_WINDOW_RESIZABLE);
+    if (win) SDL_RaiseWindow(win);   /* launched from a bundle/terminal it can start behind other windows */
     SDL_Renderer *ren = win ? SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC) : NULL;
     if (!ren && win) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
     char fonts[MAX_PATH];
@@ -2217,7 +2285,18 @@ int main(int argc, char **argv)
             SDL_FreeSurface(s);
             break;
         }
-        SDL_RenderPresent(ren);
+        /* an occluded/minimized window gets no Metal drawable on macOS: presenting there blocks
+           forever and starves input pumping, so the launcher looks completely dead behind other
+           windows. skip the present (keep pumping events) until it is visible again */
+        {
+            Uint32 wf = win ? SDL_GetWindowFlags(win) : 0;
+            if ((wf & SDL_WINDOW_MINIMIZED)
+#ifdef SDL_WINDOW_OCCLUDED
+                || (wf & SDL_WINDOW_OCCLUDED)
+#endif
+                ) SDL_Delay(16);
+            else SDL_RenderPresent(ren);
+        }
     }
     if (J.running) job_cancel();
     unload_games();
