@@ -13,7 +13,9 @@
 #include "rt.h"
 #include <setjmp.h>
 #include <sys/stat.h>
-#include <zlib.h>
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 #if defined(__linux__) || defined(__APPLE__)
 #include <unistd.h>
 #include <sys/mman.h>   /* mincore */
@@ -248,7 +250,36 @@ static int state_restore_mem(const void* buf, size_t len){
 /* ---- slots, rewind ring, triggers ---- */
 /* disk states are zlib-wrapped ("SMSZ" + u64 raw length + deflate stream): a full
    in-level capture is ~100 MB raw but compresses to a fraction of that. Plain
-   (legacy) files still load. Only the newest 3 slot files are kept on disk. */
+   (legacy) files still load. Only the newest 3 slot files are kept on disk.
+   zlib is dlopen'd at runtime (no link dependency: mingw has no libz, and a
+   stock Windows may lack zlib1.dll — then states are simply written plain). */
+typedef unsigned long (*z_bound_t)(unsigned long);
+typedef int (*z_comp_t)(unsigned char*, unsigned long*, const unsigned char*, unsigned long, int);
+typedef int (*z_uncomp_t)(unsigned char*, unsigned long*, const unsigned char*, unsigned long);
+static z_bound_t z_bound_fn;
+static z_comp_t z_comp_fn;
+static z_uncomp_t z_uncomp_fn;
+static int z_tried;
+static void z_load(void){
+  if(z_tried) return;
+  z_tried = 1;
+#if defined(_WIN32)
+  HMODULE h = LoadLibraryA("zlib1.dll");
+  if(h){
+    z_bound_fn = (z_bound_t)(void*)GetProcAddress(h, "compressBound");
+    z_comp_fn = (z_comp_t)(void*)GetProcAddress(h, "compress2");
+    z_uncomp_fn = (z_uncomp_t)(void*)GetProcAddress(h, "uncompress");
+  }
+#else
+  void* h = dlopen("libz.so.1", RTLD_NOW);
+  if(!h) h = dlopen("libz.dylib", RTLD_NOW);
+  if(h){
+    z_bound_fn = (z_bound_t)(void*)dlsym(h, "compressBound");
+    z_comp_fn = (z_comp_t)(void*)dlsym(h, "compress2");
+    z_uncomp_fn = (z_uncomp_t)(void*)dlsym(h, "uncompress");
+  }
+#endif
+}
 static long long state_file_mtime(const char* p){
 #if defined(_WIN32)
   WIN32_FILE_ATTRIBUTE_DATA a;
@@ -286,10 +317,11 @@ static int state_write_file(const char* path, const void* buf, size_t len){
   { char d[1200]; snprintf(d,sizeof d,"%sstates",g_exedir); plat_mkdir(d); }
   /* compress big states (level 1: fast, still several-fold smaller) */
   const u8* out=(const u8*)buf; size_t outlen=len; u8* wrapped=NULL;
-  if(len>65536){
-    uLongf clen=compressBound(len);
+  z_load();
+  if(z_comp_fn && z_bound_fn && len>65536){
+    unsigned long clen=z_bound_fn((unsigned long)len);
     u8* comp=malloc(clen);
-    if(comp && compress2(comp,&clen,(const Bytef*)buf,len,1)==Z_OK){
+    if(comp && z_comp_fn(comp,&clen,(const u8*)buf,(unsigned long)len,1)==0){
       wrapped=malloc((size_t)clen+12);
       if(wrapped){
         memcpy(wrapped,"SMSZ",4); memcpy(wrapped+4,&len,8);
@@ -318,8 +350,9 @@ static void* state_read_file(const char* path, size_t* len){
     u64 rawlen; memcpy(&rawlen,(u8*)b+4,8);
     void* dst=malloc(rawlen? (size_t)rawlen:1);
     if(!dst){ free(b); return NULL; }
-    uLongf dl=(uLongf)rawlen;
-    if(uncompress(dst,&dl,(const Bytef*)b+12,(uLong)n-12)!=Z_OK || dl!=rawlen){ free(dst); free(b); return NULL; }
+    unsigned long dl=(unsigned long)rawlen;
+    z_load();
+    if(!z_uncomp_fn || z_uncomp_fn(dst,&dl,(const u8*)b+12,(unsigned long)n-12)!=0 || dl!=rawlen){ free(dst); free(b); return NULL; }
     free(b); *len=(size_t)rawlen; return dst;
   }
   *len=(size_t)n; return b;
