@@ -798,7 +798,7 @@ static int job_start(const char *src)
 
 static void recompile(const char *src);   /* below, used by the extraction chain */
 
-static int job_start_extract(const char *file, const char *keys, const char *tk, const char *outdir)
+static int job_start_extract(const char *file, const char *keys, const char *tk, const char *upd, const char *dlc, const char *outdir)
 {
     char py[MAX_PATH], cmd[8192];
     memset(&J.pending, 0, sizeof J.pending);
@@ -820,14 +820,17 @@ static int job_start_extract(const char *file, const char *keys, const char *tk,
     }
     char tkpart[MAX_PATH * 2] = "";
 #ifndef _WIN32
-    char qs[MAX_PATH * 2], qk[MAX_PATH * 2], qo[MAX_PATH * 2], qh[MAX_PATH * 2], qt[MAX_PATH * 2], sp[MAX_PATH];
+    char qs[MAX_PATH * 2], qk[MAX_PATH * 2], qo[MAX_PATH * 2], qh[MAX_PATH * 2], qt[MAX_PATH * 2], qu[MAX_PATH * 2], qd[MAX_PATH * 2], sp[MAX_PATH];
     snprintf(sp, sizeof sp, "%sscripts/setup.py", px(app.here));
     px_quote(qh, sizeof qh, sp);
     px_quote(qs, sizeof qs, px(file));
     px_quote(qk, sizeof qk, px(keys));
     px_quote(qo, sizeof qo, px(outdir));
     if (tk[0]) { px_quote(qt, sizeof qt, px(tk)); snprintf(tkpart, sizeof tkpart, " --titlekeys=%s", qt); }
-    snprintf(cmd, sizeof cmd, "%s -u %s --game=%s --keys=%s%s --out-dir=%s", py, qh, qs, qk, tkpart, qo);
+    char uppart[MAX_PATH * 2 + 16] = "", dlcpart[MAX_PATH * 2 + 16] = "";
+    if (upd[0]) { px_quote(qu, sizeof qu, px(upd)); snprintf(uppart, sizeof uppart, " --update=%s", qu); }
+    if (dlc[0]) { px_quote(qd, sizeof qd, px(dlc)); snprintf(dlcpart, sizeof dlcpart, " --dlc=%s", qd); }
+    snprintf(cmd, sizeof cmd, "%s -u %s --game=%s --keys=%s%s%s%s --out-dir=%s", py, qh, qs, qk, tkpart, uppart, dlcpart, qo);
     if (!px_spawn_pipe(cmd, px(app.here), &J.pid, &J.fd)) {
         job_line("Could not start Python.");
         J.finished = 1;
@@ -837,7 +840,10 @@ static int job_start_extract(const char *file, const char *keys, const char *tk,
     char sp[MAX_PATH];
     snprintf(sp, sizeof sp, "%sscripts\\setup.py", app.here);
     if (tk[0]) snprintf(tkpart, sizeof tkpart, " --titlekeys=\"%s\"", tk);
-    snprintf(cmd, sizeof cmd, "%s -u \"%s\" --game=\"%s\" --keys=\"%s\"%s --out-dir=\"%s\"", py, sp, file, keys, tkpart, outdir);
+    char uppart[MAX_PATH * 2 + 16] = "", dlcpart[MAX_PATH * 2 + 16] = "";
+    if (upd[0]) snprintf(uppart, sizeof uppart, " --update=\"%s\"", upd);
+    if (dlc[0]) snprintf(dlcpart, sizeof dlcpart, " --dlc=\"%s\"", dlc);
+    snprintf(cmd, sizeof cmd, "%s -u \"%s\" --game=\"%s\" --keys=\"%s\"%s%s%s --out-dir=\"%s\"", py, sp, file, keys, tkpart, uppart, dlcpart, outdir);
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
     HANDLE rd, wr;
     CreatePipe(&rd, &wr, &sa, 0);
@@ -1213,8 +1219,11 @@ static int ends_with_ci(const char *s, const char *suf)
    games/<name>/, then chain into the normal recompile of that folder */
 static void extract_and_recompile(const char *file)
 {
-    char keys[MAX_PATH];
-    if (!pick_file(keys, "Pick your prod.keys (from your Switch)")) return;
+    char keys[MAX_PATH] = {0};
+    if (!ends_with_ci(file, ".nup") && !pick_file(keys, "Pick your prod.keys (from your Switch)")) return;
+    char upd[MAX_PATH] = "", dlc[MAX_PATH] = "";
+    pick_file(upd, "Pick your title update (.nsp/.xci/.nup) - or Cancel to skip it");
+    pick_file(dlc, "Pick your DLC (.nsp/.xci/.nup) - or Cancel to skip it");
     char tk[MAX_PATH] = {0};
     /* title.keys auto-detect: next to the dump, else Ryujinx's system folder */
     snprintf(tk, sizeof tk, "%s", file);
@@ -1247,7 +1256,7 @@ static void extract_and_recompile(const char *file)
     if (!name[0]) snprintf(name, sizeof name, "game");
     char outdir[MAX_PATH * 2];
     snprintf(outdir, sizeof outdir, "%s%s", app.games_dir, name);
-    if (job_start_extract(file, keys, tk, outdir)) app.screen = SCREEN_PROGRESS;
+    if (job_start_extract(file, keys, tk, upd, dlc, outdir)) app.screen = SCREEN_PROGRESS;
 }
 
 /* .nsp/.xci/.nup files directly inside a folder (the usual ROMs folder layout) */

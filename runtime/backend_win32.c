@@ -88,6 +88,20 @@ int video_has_gl(void){ return 1; }
 
 void win_fatal_box(const char* msg){ MessageBoxA(g_hwnd,msg,"SwitchRecomp",MB_OK|MB_ICONERROR); }
 
+int plat_ask_open_file(char* out, size_t n, const char* title){
+  OPENFILENAMEA of;
+  memset(&of, 0, sizeof of);
+  out[0] = 0;
+  of.lStructSize = sizeof of;
+  of.hwndOwner = g_hwnd;
+  of.lpstrFilter = "Game dumps (*.nsp;*.xci;*.nup)\0*.nsp;*.xci;*.nup\0Keys (*.keys)\0*.keys\0All files\0*.*\0";
+  of.lpstrFile = out;
+  of.nMaxFile = (DWORD)n;
+  of.lpstrTitle = title;
+  of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+  return GetOpenFileNameA(&of) && out[0];
+}
+
 /* ---------------------------------------------------------------- XInput, loaded dynamically */
 typedef struct { WORD wButtons; BYTE bLeftTrigger, bRightTrigger; SHORT sThumbLX, sThumbLY, sThumbRX, sThumbRY; } XGP;
 

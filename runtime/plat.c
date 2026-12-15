@@ -699,6 +699,49 @@ void plat_message(const char* text, int error, int wait){
   if(posix_spawnp(&pid,z[0],NULL,NULL,z,environ) && posix_spawnp(&pid,k[0],NULL,NULL,k,environ)) return;
   if(wait) reap((void*)(size_t)pid); else plat_thread(reap,(void*)(size_t)pid,1u<<20); }
 
+int plat_ask_open_file(char* out, size_t n, const char* title){
+#if defined(__APPLE__)
+  /* native chooser via a temp AppleScript (same trick as plat_message) */
+  static char esc[1024]; int e=0;
+  for(const char* p=title; *p && e<1000; p++){
+    if(*p=='\\'||*p=='"') esc[e++]='\\';
+    if(*p=='\n'){ esc[e++]='\\'; esc[e++]='n'; }
+    else esc[e++]=*p;
+  }
+  esc[e]=0;
+  char tmp[]="/tmp/swr-pick.XXXXXX"; int fd=mkstemp(tmp);
+  if(fd<0) return 0;
+  char script[1400];
+  snprintf(script,sizeof script,"POSIX path of (choose file with prompt \"%s\")\n",esc);
+  (void)!write(fd,script,strlen(script)); close(fd);
+  char cmd[300]; snprintf(cmd,sizeof cmd,"osascript %s 2>/dev/null",tmp);
+  FILE* p=popen(cmd,"r");
+  unlink(tmp);
+  if(!p) return 0;
+  out[0]=0;
+  if(!fgets(out,(int)n,p)) out[0]=0;
+  pclose(p);
+  out[strcspn(out,"\r\n")]=0;
+  return out[0]!=0;
+#else
+  if(!getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY")) return 0;
+  char cmd[2048], t[600];
+  px_quote(t,sizeof t,title);
+  if(!system("command -v zenity >/dev/null 2>&1"))
+    snprintf(cmd,sizeof cmd,"zenity --file-selection --title=%s 2>/dev/null",t);
+  else if(!system("command -v kdialog >/dev/null 2>&1"))
+    snprintf(cmd,sizeof cmd,"kdialog --title %s --getopenfilename . 2>/dev/null",t);
+  else return 0;
+  FILE* p=popen(cmd,"r");
+  if(!p) return 0;
+  out[0]=0;
+  if(!fgets(out,(int)n,p)) out[0]=0;
+  pclose(p);
+  out[strcspn(out,"\r\n")]=0;
+  return out[0]!=0;
+#endif
+}
+
 void plat_install_crash_handler(void){
   struct sigaction sa; memset(&sa,0,sizeof sa); sa.sa_sigaction=sighandler; sa.sa_flags=SA_SIGINFO|SA_ONSTACK;
   static char altstack[65536]; stack_t ss; ss.ss_sp=altstack; ss.ss_size=sizeof altstack; ss.ss_flags=0; sigaltstack(&ss,NULL);

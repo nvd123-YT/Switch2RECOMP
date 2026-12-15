@@ -82,6 +82,7 @@ typedef sigjmp_buf plat_jmpbuf;
 void  plat_guard_enter(void* rec);   /* NULL leaves */
 void* plat_guard_get(void);
 void plat_message(const char* text, int error, int wait);   /* desktop dialog, Linux only */
+int  plat_ask_open_file(char* out, size_t n, const char* title);   /* native open-file picker; 1 = picked */
 int  plat_ncpu(void);
 void plat_battery(int* percent, int* charging);
 extern __thread void* tls_thread;

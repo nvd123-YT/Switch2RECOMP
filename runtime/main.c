@@ -637,6 +637,95 @@ static void split_path(const char* argv0){
   if(s){ s[1]=0; strncpy(g_exedir,p,1023); } else g_exedir[0]=0;
 }
 
+/* first launch without a romfs: ask for the dump + prod.keys and extract with the bundled
+   tools/setup.py (hactool/zstd ride along in tools/), instead of dying silently */
+static int dir_nonempty(const char* p){
+  PDir d; if(plat_dir_open(&d,p)) return 0;
+  int has=plat_dir_next(&d); plat_dir_close(&d); return has;
+}
+static void shell_quote(char* out, size_t n, const char* in){
+#if defined(_WIN32)
+  snprintf(out,n,"\"%s\"",in);
+#else
+  int o=0;
+  if(o<(int)n-1) out[o++]='\'';
+  for(const char* p=in; *p; p++){
+    if(*p=='\''){ if(o+3<(int)n){ out[o++]='\''; out[o++]='\\'; out[o++]='\''; out[o++]='\''; } }
+    else if(o<(int)n-1) out[o++]=*p;
+  }
+  if(o<(int)n-1) out[o++]='\'';
+  out[o]=0;
+#endif
+}
+static int ensure_romfs(void){
+  char rp[1200];
+  snprintf(rp,sizeof rp,"%sromfs",g_datadir);
+  if(plat_is_dir(rp) && dir_nonempty(rp)) return 1;
+  char setup[1200];
+  snprintf(setup,sizeof setup,"%stools/setup.py",g_exedir);
+  if(access(setup,4)!=0 && access(setup,0)!=0)   /* release layout: tools/ next to the .app */
+    snprintf(setup,sizeof setup,"%s../tools/setup.py",g_exedir);
+  if(access(setup,4)!=0 && access(setup,0)!=0){
+    plat_message("This game needs its data files extracted first, but the extractor (tools/setup.py) is missing next to the game.\n\nReinstall the release, or play via RecompLauncher, which sets this up for you.",1,1);
+    return 0;
+  }
+  char game[1100], keys[1100], upd[1100] = "", dlc[1100] = "";
+  if(!plat_ask_open_file(game,sizeof game,"Pick your game dump (.nsp, .xci or .nup)")) return 0;
+  { /* .nup dumps are unencrypted: no keys needed */
+    size_t gl=strlen(game);
+    int is_nup = gl>4 && !strcasecmp(game+gl-4,".nup");
+    if(!is_nup && !plat_ask_open_file(keys,sizeof keys,"Pick your prod.keys (from your Switch)")) return 0;
+    if(is_nup) keys[0]=0;
+  }
+  plat_ask_open_file(upd,sizeof upd,"Pick your title update (.nsp/.xci/.nup) - or Cancel to skip it");
+  plat_ask_open_file(dlc,sizeof dlc,"Pick your DLC (.nsp/.xci/.nup) - or Cancel to skip it");
+  /* title.keys auto-detect: next to the dump, else Ryujinx's system folder */
+  char tk[1200]={0};
+  snprintf(tk,sizeof tk,"%s",game);
+  { char* sl=strrchr(tk,'/'); char* sb=strrchr(tk,'\\'); char* s=sl&&sb? (sl>sb?sl:sb) : sl? sl : sb;
+    if(s){ s[1]=0; strncat(tk,"title.keys",sizeof tk-strlen(tk)-1); } }
+  if(access(tk,4)!=0){ tk[0]=0;
+#if defined(_WIN32)
+    const char* a=getenv("APPDATA"); if(a) snprintf(tk,sizeof tk,"%s\\Ryujinx\\system\\title.keys",a);
+#elif defined(__APPLE__)
+    const char* h=getenv("HOME"); if(h) snprintf(tk,sizeof tk,"%s/Library/Application Support/Ryujinx/system/title.keys",h);
+#else
+    const char* h=getenv("HOME"); if(h) snprintf(tk,sizeof tk,"%s/.config/Ryujinx/system/title.keys",h);
+#endif
+    if(access(tk,4)!=0) tk[0]=0;
+  }
+  /* install dir for setup.py's data-dir lookup: the folder holding the .app (or the exe folder) */
+  char dest[1200];
+  { const char* marker=".app/Contents/MacOS";
+    const char* at=strstr(g_exedir,marker);
+    if(at){ size_t dl=(size_t)(at-g_exedir); /* up to ".app" */ dl+=4; const char* sl=NULL; for(const char* p=g_exedir;p<g_exedir+dl;p++) if(*p=='/'||*p=='\\') sl=p;
+      if(sl){ snprintf(dest,sizeof dest,"%.*s",(int)(sl-g_exedir),g_exedir); } else snprintf(dest,sizeof dest,"%s",g_exedir); }
+    else { snprintf(dest,sizeof dest,"%s",g_exedir); size_t l=strlen(dest); while(l>1&&(dest[l-1]=='/'||dest[l-1]=='\\')) dest[--l]=0; }
+  }
+  const char* py="python3";
+#if defined(_WIN32)
+  py="python";
+#else
+  if(system("command -v python3 >/dev/null 2>&1")) py="python";
+#endif
+  char q1[2400],q2[2400],q3[2400],q4[2400],q5[2400],q6[2400],q7[2400],cmd[8192];
+  shell_quote(q1,sizeof q1,setup); shell_quote(q2,sizeof q2,game); shell_quote(q3,sizeof q3,keys); shell_quote(q4,sizeof q4,dest);
+  char tkpart[2600]="";
+  if(tk[0]){ shell_quote(q5,sizeof q5,tk); snprintf(tkpart,sizeof tkpart," --titlekeys=%s",q5); }
+  char uppart[2600]="", dlcpart[2600]="";
+  if(upd[0]){ shell_quote(q6,sizeof q6,upd); snprintf(uppart,sizeof uppart," --update=%s",q6); }
+  if(dlc[0]){ shell_quote(q7,sizeof q7,dlc); snprintf(dlcpart,sizeof dlcpart," --dlc=%s",q7); }
+  snprintf(cmd,sizeof cmd,"%s %s --game=%s%s%s%s%s --dest=%s",py,q1,q2, keys[0]? " --keys=":"", keys[0]? q3:"", tkpart, uppart, dlcpart, q4);
+  LOG("first launch: extracting your dump with %s\n",cmd);
+  plat_message("Extracting your game dump now - this can take a minute or two. The game starts right after.",0,0);
+  int rc=system(cmd);
+  if(rc!=0){
+    plat_message("Extraction failed. Make sure the dump and prod.keys belong together,\nand that python3 and openssl are installed. Details are in the log next to the game.",1,1);
+    return 0;
+  }
+  return plat_is_dir(rp) && dir_nonempty(rp);
+}
+
 int swr_main(int argc, char** argv){
   split_path(argv[0]);
   char ini[1400];
@@ -657,6 +746,7 @@ int swr_main(int argc, char** argv){
     if(f){ u8 h[0x10]; if(fread(h,1,0x10,f)==0x10 && !memcmp(h,"META",4) && ((h[0x0C]>>1)&7)==1){ mem_layout_36bit(); LOG("npdm: 36-bit address space (stack and TLS kept below 64 GB)\n"); } fclose(f); } }
   if((g_title_id>>56)==0x04 && !getenv("SWR_HEAP8")){ mem_layout_nx2(); LOG("memory: Switch 2 layout, 12 GB heap region\n"); }
   mem_init(); if(g_opt_null_trap){ plat_vm_readonly(g_mem,0x10000); LOG("null_trap: writes to page 0 crash with a log\n"); }
+  if(!ensure_romfs()){ fflush(NULL); _exit(1); }   /* first launch: ask for the dump and extract it */
   kernel_init(); build_dispatch();
   if(g_mod->init) g_mod->init(&g_rtapi);
   load_hints();
