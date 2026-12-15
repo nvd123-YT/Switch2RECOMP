@@ -6,6 +6,7 @@
 #include "rt.h"
 #include "audio.h"
 #include <windows.h>
+#include <commdlg.h>   /* OPENFILENAMEA / GetOpenFileNameA for the first-launch picker (windows.h skips it lean) */
 #include <math.h>
 #include <mmsystem.h>  /* timeBeginPeriod (windows.h leaves it out with WIN32_LEAN_AND_MEAN) */
 
